@@ -452,6 +452,7 @@ impl Dictionary {
 }
 
 pub struct Shape {
+    key_mask:u32,
     /// Transition-tree parent; `None` for roots and dictionary shapes.
     pub parent: Option<ShapeId>,
     /// The property this node adds (meaningless when `count == 0`).
@@ -481,6 +482,7 @@ impl Shape {
             key: PropertyKey::index(0).unwrap(),
             flags: PropertyFlags::DEFAULT,
             slot: NONE,
+            key_mask:0,
             count: 0,
             width: 0,
             prototype,
@@ -550,7 +552,7 @@ impl Heap {
         need: &Need,
     ) -> ShapeId {
         let key = (prototype.map_or(NONE, |p| p.0), kind);
-        if let Some((cached, shape)) = self.last_root
+        if let Some((cached, shape)) = self.last_root[((key.0 as usize) ^ (kind as usize * 5)) & 15]
             && cached == key
         {
             return shape;
@@ -567,7 +569,7 @@ impl Heap {
         need: &Need,
     ) -> ShapeId {
         if let Some(&shape) = self.shape_roots.get(&key) {
-            self.last_root = Some((key, shape));
+            self.last_root[((key.0 as usize) ^ (kind as usize * 5)) & 15] = Some((key, shape));
             return shape;
         }
         if let Some(prototype) = prototype {
@@ -597,7 +599,7 @@ impl Heap {
         if cache {
             self.shape_roots.insert(key, shape);
         }
-        self.last_root = Some((key, shape));
+        self.last_root[((key.0 as usize) ^ (kind as usize * 5)) & 15] = Some((key, shape));
         shape
     }
 
@@ -632,6 +634,7 @@ impl Heap {
         child.flags = flags;
         child.slot = parent.width;
         child.count = parent.count + 1;
+        child.key_mask=parent.key_mask | 1u32.wrapping_shl(key.raw());
         child.width = parent.width + flags.width();
         let child = ShapeId(self.shapes.alloc(child, &mut self.gc.room));
         // A replay has already passed its safepoint for all the remaining
@@ -696,6 +699,8 @@ impl Heap {
         if let Some(dictionary) = &record.dictionary {
             return dictionary.find(key);
         }
+        // Only transition shapes. A set bit still needs an exact lookup.
+        if record.key_mask & 1u32.wrapping_shl(key.raw())==0 {return None}
         if record.count > TABLE_THRESHOLD {
             return match record.table.get() {
                 Some(table) => table.get(&key).copied(),

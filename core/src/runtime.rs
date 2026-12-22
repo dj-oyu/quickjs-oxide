@@ -1082,3 +1082,16 @@ impl Runtime {
         self.native_cx().release(handle);
     }
 }
+
+impl Runtime {
+    pub fn load_czc<'a>(&mut self,buf:&'a [u8],mode:u8)->Option<&'a str>{self.heap.vm.jit.load_czc(buf,mode)}
+    pub fn backend_mode(&mut self, mode:u8){
+        #[cfg(feature="oracle")]
+        {self.heap.vm.jit.oracle=mode==2;}
+        self.heap.vm.jit.fast=mode!=3;
+        self.heap.vm.jit.mask=if mode==3 {0}else{63};
+    }
+    pub fn opt_mask(&mut self,mask:u8){self.heap.vm.jit.mask=mask}
+    pub fn counters(&self)->[usize;5]{self.heap.vm.jit.count}
+    pub fn native_report(&self) {self.heap.vm.jit.report()}
+}

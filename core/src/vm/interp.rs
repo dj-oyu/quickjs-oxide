@@ -112,6 +112,7 @@ fn prepare_frame(
     this: Value,
     function: ObjectId,
 ) -> Result<u32, Throw> {
+    if !unit.captures.is_empty() && !unit.has(flags::CONSTRUCTOR|flags::GENERATOR|flags::ASYNC|flags::SCRIPT|flags::MODULE|flags::EVAL){jit::ctor::hydrate(cx,unit,function)?;}
     let parameters = unit.parameter_count as usize;
     let end = base + unit.register_count as usize;
     let vm = &mut cx.heap.vm;
@@ -1199,7 +1200,7 @@ fn captured_cell(
 
 /// `MakeClosure`: a function over child `index` of the running unit, with the
 /// cells its capture list names, and a `prototype` object for a constructor.
-#[inline(never)]
+#[inline(always)]
 fn make_closure(
     cx: &mut Cx<'_>,
     frame: &Frame,
@@ -1270,11 +1271,15 @@ fn closure_function(
 ) -> Result<ObjectId, Throw> {
     let (prototype, cache) = closure_kind(child_unit);
     let function_prototype = cx.realm.intrinsic(prototype);
+    if let Some(shape) = cx.heap.pending_closure_shapes[cache]
+        && cx.heap.prototype_of_shape(shape) == Some(function_prototype) {
+        return cx.heap.alloc_pending_function(shape, scope, child, child_unit.has(flags::CONSTRUCTOR))
+            .map_err(|e|error::heap_error(cx,e));
+    }
     let function = cx
         .heap
         .alloc_closure(Some(function_prototype), scope, child)
         .map_err(|error| error::heap_error(cx, error))?;
-    cx.heap.roots().push(Value::object(function));
     if child_unit.has(flags::CONSTRUCTOR) {
         cx.heap
             .set_object_flag(function, crate::heap::object::flags::CONSTRUCTOR);
@@ -1284,6 +1289,7 @@ fn closure_function(
             cx.heap.apply_pending_shape(function, shape);
         }
         _ => {
+            cx.heap.roots().push(Value::object(function));
             let names = cx.realm.names;
             let data = PropertyFlags::data(false, false, true);
             let mut entries = vec![
@@ -1935,7 +1941,6 @@ enum Called<'a> {
 #[allow(clippy::too_many_arguments)]
 fn invoke<'a, const CONSTRUCT: bool, const TAIL: bool>(
     cx: &mut Cx<'a>,
-    frame: &mut Frame,
     caller: &CodeUnit,
     mut function: Value,
     mut target: Callee,
@@ -1946,6 +1951,7 @@ fn invoke<'a, const CONSTRUCT: bool, const TAIL: bool>(
     dst: u8,
     site: Option<usize>,
 ) -> Called<'a> {
+    let frame = top_frame(&cx.heap.vm.frames);
     let base = frame.base as usize;
     let mut via = 0;
     if let Callee::Native(Native::FunctionCall | Native::FunctionApply) = target
@@ -1979,7 +1985,6 @@ fn invoke<'a, const CONSTRUCT: bool, const TAIL: bool>(
             let next = cx.unit(unit_id);
             match enter_callee::<CONSTRUCT, TAIL>(cx, &next, &next_frame, function, this, site) {
                 Entry::Entered => {
-                    *frame = next_frame;
                     Called::Entered(next)
                 }
                 Entry::Threw(throw) | Entry::Failed(Err(throw)) => Called::Threw(throw),
@@ -1997,7 +2002,7 @@ fn invoke<'a, const CONSTRUCT: bool, const TAIL: bool>(
                 CONSTRUCT,
                 pc - 1,
             );
-            complete_call(cx, frame_end(frame, caller), result, TAIL)
+            complete_call(cx, frame_end(&frame, caller), result, TAIL)
         }
     }
 }
@@ -2027,11 +2032,11 @@ fn complete_call<'a>(
 #[inline(never)]
 fn special_call<'a>(
     cx: &mut Cx<'a>,
-    frame: &mut Frame,
     unit: &CodeUnit,
     insn: Insn,
     pc: usize,
 ) -> Called<'a> {
+    let frame = top_frame(&cx.heap.vm.frames);
     let base = frame.base as usize;
     let b = insn.b as usize;
     match insn.op {
@@ -2051,7 +2056,6 @@ fn special_call<'a>(
             };
             invoke::<true, false>(
                 cx,
-                frame,
                 unit,
                 function,
                 callee(cx.heap, function),
@@ -2072,7 +2076,6 @@ fn special_call<'a>(
             };
             invoke::<false, false>(
                 cx,
-                frame,
                 unit,
                 function,
                 callee(cx.heap, function),
@@ -2095,7 +2098,6 @@ fn special_call<'a>(
             };
             invoke::<false, true>(
                 cx,
-                frame,
                 unit,
                 function,
                 callee(cx.heap, function),
@@ -2135,7 +2137,15 @@ fn local_binding_error(cx: &mut Cx<'_>, insn: Insn) -> Throw {
 /// `regs` is the running frame's window. It borrows the register file, so
 /// every arm that calls into the heap copies its operands out first and
 /// takes the window again afterwards (`set!`, `write!`, and the common tail).
-pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
+#[allow(unsafe_code)]
+pub(crate) mod jit;
+pub(super) fn run_at(cx:&mut Cx<'_>,start:usize)->Result<Value,Throw>{
+    #[cfg(feature="oracle")]
+    if cx.heap.vm.jit.oracle { return oracle(cx,start) }
+    jit::run(cx,start)
+}
+#[cfg(feature="oracle")]
+fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
     let entry = top_frame(&cx.heap.vm.frames);
 
     // The running unit: borrowed from the code store, or from `held`, which
@@ -2245,7 +2255,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
 
     // Uncommon calls materialize the caller only for the helper's duration.
     macro_rules! called {
-        ($dispatch:lifetime, $restore:lifetime, $insn:ident, $next_frame:ident => $result:expr) => {{
+        ($dispatch:lifetime, $restore:lifetime, $insn:ident => $result:expr) => {{
             match $result {
                 Called::Entered(next) => {
                     unit = match next {
@@ -2258,7 +2268,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         UnitRef::Dynamic(next) => hold_dynamic_unit(&mut held, next),
                     };
                     code = &unit.code;
-                    base = $next_frame.base as usize;
+                    base = top_frame(&cx.heap.vm.frames).base as usize;
 
                     ic_base = unit.active_ic_base();
                     pc = 0;
@@ -3025,7 +3035,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::New
                     | Opcode::CallSpread
                     | Opcode::NewSpread => {
-                        let mut next_frame;
                         let result = if matches!(insn.op, Opcode::Call | Opcode::CallMethod) {
                             let b = insn.b as usize;
                             let method = insn.op == Opcode::CallMethod;
@@ -3110,10 +3119,8 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             } else {
                                 Callee::NotCallable
                             };
-                            next_frame = current_frame!();
                             invoke::<false, false>(
                                 cx,
-                                &mut next_frame,
                                 unit,
                                 function,
                                 target,
@@ -3125,10 +3132,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                                 None,
                             )
                         } else {
-                            next_frame = current_frame!();
-                            special_call(cx, &mut next_frame, unit, *insn, pc)
+                            special_call(cx, unit, *insn, pc)
                         };
-                        called!('dispatch, 'restore, insn, next_frame => result)
+                        called!('dispatch, 'restore, insn => result)
                     }
                     Opcode::Return | Opcode::ReturnUndefined => {
                         let value = if insn.op == Opcode::Return {

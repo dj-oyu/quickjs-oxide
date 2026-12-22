@@ -455,6 +455,7 @@ impl Heap {
 
     /// A full collection.
     pub fn collect(&mut self) {
+        crate::heap::buffer::invalidate_abi();
         let start = crate::clock::Stopwatch::start(self.gc.clock);
         let before = self.used_bytes();
         self.mark_from_roots();
@@ -923,7 +924,7 @@ impl Heap {
                 .retain(|dependent| objects.is_marked(dependent.0));
             true
         });
-        self.last_root = None;
+        self.last_root = [None;16];
         let shapes = &mut self.shapes;
         self.shape_roots
             .retain(|_, shape| shapes.is_marked(shape.0));

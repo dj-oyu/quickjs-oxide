@@ -244,16 +244,17 @@ use crate::bytecode::{Insn, Opcode};
 /// Runs one iteration opcode with the root stack cut back afterwards. A record
 /// occupies three registers: the iterator, its `next` and a done flag; or, for
 /// a pristine array, the array, `Value::EMPTY` and the next index.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn iter_op(cx: &mut Cx<'_>, frame: &Frame, insn: Insn) -> Result<(), Throw> {
     let mark = cx.heap.roots().mark();
-    let result = iter_op_rooted(cx, frame, insn);
+    let result = iter_op_rooted(cx, frame.base, insn);
     cx.heap.roots().truncate(mark);
     result
 }
 
-fn iter_op_rooted(cx: &mut Cx<'_>, frame: &Frame, insn: Insn) -> Result<(), Throw> {
-    let base = frame.base as usize;
+#[inline(never)]
+fn iter_op_rooted(cx: &mut Cx<'_>, frame: u32, insn: Insn) -> Result<(), Throw> {
+    let base = frame as usize;
     let at = |register: u8| base + register as usize;
     match insn.op {
         Opcode::IterStart => {

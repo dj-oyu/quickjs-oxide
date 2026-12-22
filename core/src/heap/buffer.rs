@@ -8,6 +8,10 @@
 //! over a buffer object held in its internal slot 0.
 
 use alloc::sync::Arc;
+// Any collection or mutable access revokes the cached raw spans before
+// an allocation can be freed, transferred, resized or mutably borrowed.
+pub(crate) static ABI_EPOCH:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(1);
+pub(crate) fn invalidate_abi(){ABI_EPOCH.fetch_add(1,Ordering::Relaxed);}
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -153,6 +157,7 @@ impl Buffer {
     /// the heap can admit a private copy before taking this borrow.
     #[inline]
     pub fn write(&mut self, offset: usize, data: &[u8]) {
+        invalidate_abi();
         if data.is_empty() {
             return;
         }
@@ -170,6 +175,7 @@ impl Buffer {
     /// Copies `len` bytes within an already writable buffer (`memmove`).
     /// The same range and storage requirements as [`Self::write`] apply.
     pub fn copy_within(&mut self, from: usize, to: usize, len: usize) {
+        invalidate_abi();
         if len == 0 {
             return;
         }
@@ -194,6 +200,7 @@ impl Buffer {
     }
 
     pub fn owned_slice_mut(&mut self) -> Option<&mut Vec<u8>> {
+        invalidate_abi();
         match &mut self.store {
             Store::Owned(bytes) => Some(bytes),
             Store::Shared(_) | Store::Static(_) => None,

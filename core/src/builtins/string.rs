@@ -339,6 +339,10 @@ pub(crate) fn find(haystack: &[u16], needle: &[u16], from: usize) -> Option<usiz
     if needle.len() > haystack.len() {
         return None;
     }
+    #[cfg(not(feature="stock"))]
+    if haystack.len().saturating_sub(from)>=16 {
+        return crate::neon::text(haystack,needle,from,haystack.len()-needle.len()+1,false);
+    }
     (from..=haystack.len() - needle.len()).find(|&at| haystack[at..at + needle.len()] == *needle)
 }
 
@@ -372,6 +376,11 @@ pub(super) fn last_index_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
         return Ok(Value::int32(-1));
     }
     let start = start.min(haystack.len() - needle.len());
+    #[cfg(not(feature="stock"))]
+    if !needle.is_empty() && start>=15 {
+        let hit=crate::neon::text(&haystack,&needle,0,start+1,true);
+        return Ok(Value::int32(hit.map_or(-1,|i|i as i32)));
+    }
     let found = (0..=start)
         .rev()
         .find(|&at| haystack[at..at + needle.len()] == *needle);

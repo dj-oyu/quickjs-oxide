@@ -163,7 +163,7 @@ pub struct Heap {
     /// Transition-tree roots by `(prototype index or NONE, kind)`. Weak.
     pub(crate) shape_roots: FxHashMap<(u32, ObjectKind), ShapeId>,
     /// One-entry cache in front of `shape_roots`; cleared by every collection.
-    pub(crate) last_root: Option<((u32, ObjectKind), ShapeId)>,
+    pub(crate) last_root: [Option<((u32, ObjectKind), ShapeId)>; 16],
     /// Weak in key and dependents.
     pub(crate) prototypes: FxHashMap<ObjectId, PrototypeInfo>,
     pub(crate) dependent_bytes: usize,
@@ -254,7 +254,7 @@ impl Heap {
             code: code::DynamicUnits::default(),
             regexps: Default::default(),
             shape_roots: FxHashMap::default(),
-            last_root: None,
+            last_root: [None;16],
             prototypes: FxHashMap::default(),
             dependent_bytes: 0,
             roots: Roots::default(),
@@ -554,15 +554,14 @@ impl Heap {
             },
             &mut self.gc.room,
         );
-        let header = ObjectHeader::new(
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room,||ObjectHeader::new(
             kind,
             shape,
             range,
             Range::EMPTY,
             payload,
             flags::EXTENSIBLE | extra_flags,
-        );
-        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+        ))))
     }
 
     /// The internal record of an object of a kind with internal slots.
@@ -648,11 +647,10 @@ impl Heap {
         let shape = self.root_shape(prototype, kind, &need);
         let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let elements = self.values.alloc(element_capacity, &mut self.gc.room);
-        let header = ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE);
-        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room,||ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE))))
     }
 
-    #[inline]
+    #[inline(always)]
     fn alloc_object_with(
         &mut self,
         kind: ObjectKind,
@@ -694,8 +692,7 @@ impl Heap {
         if kind == ObjectKind::Function {
             object_flags |= flags::CALLABLE;
         }
-        let header = ObjectHeader::new(kind, shape, slots, elements, payload, object_flags);
-        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room,||ObjectHeader::new(kind, shape, slots, elements, payload, object_flags))))
     }
 
     pub fn object_kind(&self, object: ObjectId) -> ObjectKind {
@@ -1134,6 +1131,32 @@ impl Heap {
         let payload = self.objects.get(function.0).payload;
         self.payloads.functions.get_mut(payload).bytecode = ids[0];
         Ok(function)
+    }
+
+// pending_closure_shapes is rooted by collect_keeping. No temporary
+    // root shape or property storage is needed for this pending function.
+    pub(crate) fn alloc_pending_function(
+        &mut self,
+        shape: ShapeId,
+        scope: Option<ScopeId>,
+        child: BytecodeId,
+        constructor: bool,
+    ) -> Result<ObjectId, HeapError> {
+        let need = Need { objects: 1, functions: 1, ..Need::default() };
+        let keep = scope.map_or(Value::UNDEFINED, |s| Value::object(s.object()));
+        self.safepoint(&need, &[keep])?;
+        debug_assert!(self.pending_closure_shapes.contains(&Some(shape)));
+        debug_assert!(self.payloads.bytecode.is_live(child.0));
+        let record = FunctionRecord {
+            scope: scope.map_or(NONE, |s| s.0),
+            bytecode: child.0, native: NONE, home_object: NONE, fields: NONE,
+        };
+        let payload = self.payloads.functions.alloc(record, &mut self.gc.room);
+        let mut bits = flags::EXTENSIBLE | flags::CALLABLE;
+        if constructor { bits |= flags::CONSTRUCTOR; }
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room, || {
+            ObjectHeader::new(ObjectKind::Function, shape, Range::EMPTY, Range::EMPTY, payload, bits)
+        })))
     }
 
     /// A closure over `bytecode`, for `MakeClosure`: no slots, its

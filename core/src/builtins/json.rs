@@ -1247,6 +1247,11 @@ fn quote(out: &mut Vec<u16>, units: &[u16]) {
     out.push(0x22);
     let mut index = 0;
     while index < units.len() {
+        #[cfg(not(feature="stock"))]
+        if units.len()-index>=8 {
+            let count=crate::neon::plain_json(&units[index..]);
+            if count!=0 {out.extend_from_slice(&units[index..index+count]);index+=count;continue}
+        }
         let unit = units[index];
         index += 1;
         let escape = match unit {

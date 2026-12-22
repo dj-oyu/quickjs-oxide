@@ -32,6 +32,7 @@ pub(crate) fn buffer(heap: &Heap, buffer: ObjectId) -> &Buffer {
 
 #[inline]
 pub(crate) fn buffer_mut(heap: &mut Heap, buffer: ObjectId) -> &mut Buffer {
+    crate::heap::buffer::invalidate_abi();
     match &mut heap.internal_mut(buffer).data {
         InternalData::Buffer(buffer) => buffer,
         _ => unreachable!("a buffer"),

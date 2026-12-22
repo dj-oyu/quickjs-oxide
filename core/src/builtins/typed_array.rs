@@ -869,6 +869,12 @@ pub(super) fn fill(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         return Ok(Value::object(object));
     }
     let store = typed::writable(cx, buffer)?;
+    #[cfg(not(feature="stock"))]
+    if (last-first)*size >= 16 && let Some(dst)=store.owned_slice_mut() {
+        let begin=view.byte_offset+first*size;
+        crate::neon::fill(&mut dst[begin..view.byte_offset+last*size],&bytes[..size]);
+        return Ok(Value::object(object));
+    }
     for index in first..last {
         store.write(view.byte_offset + index * size, &bytes[..size]);
     }
@@ -927,6 +933,8 @@ fn search(cx: &mut Cx<'_>, site: CallSite, mode: u8) -> Result<Value, Throw> {
         } else {
             length as f64 - 1.0
         };
+        #[cfg(not(feature="stock"))]
+        if let Some(v)=crate::neon::search(cx,object,length,target,start,mode){return Ok(v)}
         let mut index = start;
         while index >= 0.0 {
             if let Some(value) = typed::get_element(cx, object, index)?
@@ -947,6 +955,8 @@ fn search(cx: &mut Cx<'_>, site: CallSite, mode: u8) -> Result<Value, Throw> {
     } else {
         (length as f64 + relative).max(0.0)
     };
+    #[cfg(not(feature="stock"))]
+    if let Some(v)=crate::neon::search(cx,object,length,target,index,mode){return Ok(v)}
     while index < length as f64 {
         let value = typed::get_element(cx, object, index)?;
         let found = match value {

@@ -1,6 +1,0 @@
-{
-  {
-    var value;
-  }
-  let value;
-}
