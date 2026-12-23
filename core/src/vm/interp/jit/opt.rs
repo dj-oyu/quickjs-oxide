@@ -8,32 +8,6 @@ unsafe extern "C" {
 
 #[repr(C)]
 pub(super) struct Access(*const Value, *mut Value);
-pub(super) extern "C" fn own(st: &mut State, args: u64) -> Access {
-    let miss = Access(core::ptr::null(), core::ptr::null_mut());
-    let heap = &mut *st.cx.heap;
-    let base = top_frame(&heap.vm.frames).base as usize;
-    let regs = window(&mut heap.vm.registers, base);
-    if st.image.inline {st.regs=regs.as_mut_ptr();}
-    let Some(obj) = regs[(args >> 8) as u8 as usize].as_object() else {
-        return miss;
-    };
-    let site=st.unit.active_ic_base() + (args >> 16) as u8 as usize;
-    let mut entry=heap.ics.entries[site];
-    let h=heap.objects.get(obj.index());
-    if h.shape.0!=entry.w0 {
-        let Some(row)=heap.ics.poly_row(site) else{return miss};
-        let Some(&hit)=row.iter().find(|e|e.w0==h.shape.0) else{return miss};
-        entry=hit;
-    }
-    if entry.w1!=NONE || entry.w0==ic::EMPTY_TAG {return miss}
-    heap.vm.jit.count[4] += 1;
-    Access(
-        heap.values.slot_ptr(h.slots_start + entry.w2),
-        unsafe{regs.as_mut_ptr().add(args as u8 as usize)},
-    )
-}
-
-
 pub(super) extern "C" fn fixed(st:&mut State,args:u64)->Access {
     let heap=&mut *st.cx.heap;
     let base=top_frame(&heap.vm.frames).base as usize;

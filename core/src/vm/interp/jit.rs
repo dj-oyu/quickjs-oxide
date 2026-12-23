@@ -80,7 +80,15 @@ extern "C" fn unpack3(st: &mut State, pc: usize, _: u64) -> u32 {
     if !(0..=i32::MAX - 3).contains(&start) {
         return 0;
     }
-    let values = [0, 1, 2].map(|j| h.get_element(array, start as u32 + j));
+    // Check the whole dense span once, including the array's logical length.
+    let header = h.header(array);
+    let start_index = start as usize;
+    if header.kind == ObjectKind::Array && start_index + 3 > header.payload as usize {
+        return 0;
+    }
+    let Some(values) = h.values.slice(header.elements()).get(start_index..start_index + 3) else {
+        return 0;
+    };
     if values.iter().any(|x| x.is_empty()) {
         return 0;
     }
@@ -265,6 +273,7 @@ impl State<'_, '_> {
     }
 }
 impl Asm {
+    #[inline(never)]
     fn helper(&mut self, f: usize) {
         self.words.push(0xaa1303e0);
         self.imm(16, f as u64);
@@ -1044,6 +1053,7 @@ impl Asm {
         self.words.push(0xf9000009 | a);
         true
     }
+    #[inline(never)]
     fn imm(&mut self, r: u32, n: u64) {
         // MOVZ clears every other halfword. Start at the first nonzero one.
         let mut op = 0xd2800000 | r;
@@ -1055,6 +1065,7 @@ impl Asm {
             }
         }
     }
+    #[inline(never)]
     fn branch(&mut self, pc: usize) {
         self.patches.push((self.words.len(), pc));
         self.words.push(0);
@@ -1242,13 +1253,13 @@ impl Image {
                 let fixed = !callee && wide.as_ref().is_some_and(|w| !w.access.is_empty()) && hinted(pc);
                 if fixed {
                     a.slot_fast(i, pc, wide.as_ref().unwrap());
+                    // Only fixed sites need a second helper to populate the guard.
+                    // Other loads go straight to GetField's existing inline cache.
+                    a.imm(1, operands);
+                    a.helper(opt::fixed as *const () as usize);
+                    a.words.extend([0xb4000080, 0xf9400009, 0xf9000029]);
+                    a.branch(pc + 1);
                 }
-                // AAPCS64 returns the guarded source and destination in x0,x1.
-                a.imm(1, operands);
-                let lookup = if fixed { opt::fixed } else { opt::own };
-                a.helper(lookup as usize);
-                a.words.extend([0xb4000080, 0xf9400009, 0xf9000029]);
-                a.branch(pc + 1);
             }
             if direct && hints.iter().any(|&k| k != 0) && i.op == Opcode::Return {
                 // Return the register index to the suspended generated caller.

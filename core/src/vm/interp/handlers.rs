@@ -3,7 +3,11 @@ macro_rules! opcode_handlers {
  ($($name:ident,$func:ident,$jump:literal;)+) =>{
  fn select(op:Opcode)->Helper{match op{$(Opcode::$name=>$func,)+}}
  $(extern "C" fn $func(st:&mut State,index:usize,args:u64)->u32{
- execute_opcode(st,index,args,Opcode::$name,$jump)
+ if $jump || specialize(Opcode::$name) {
+     execute_opcode::<true>(st,index,args,Opcode::$name,$jump)
+ } else {
+     shared(st,index,args,Opcode::$name,$jump)
+ }
  })+
  }}
 opcode_handlers! {
@@ -213,8 +217,32 @@ Yield,op_Yield,false;
 YieldStar,op_YieldStar,false;
 Await,op_Await,false;
 }
+// Resolve this policy at compile time. Keep less frequent operations on one
+// shared path instead of cloning the whole interpreter into each ABI entry.
+const fn specialize(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(op,
+        LoadConst | LoadFunction | LoadCaptured | StoreCaptured
+        | NewCell | NewCellEmpty | ClearCell | LoadCell | StoreCell | CheckCellInit
+        | Inc | IncGetElem | Dec | Add | AddI | Sub | SubI | Mul | MulI
+        | StrictEq | StrictNeq | Not | IsUndefinedOrNull | InstanceOf
+        | GetField | SetField | DefineField | GetElem | SetElem | GetGlobal
+        | GetPrivate | PutPrivate | DefinePrivate | GetPrivateMethod
+        | NewObject | NewArray | NewObjectLit | InitField | FinishObjectLit
+        | IterStart | IterNext | IterClose | InitFields | CheckCtor | Rest
+        | MakeClosure | Call | CallMethod | New | Return | ReturnUndefined
+    )
+}
+
+#[inline(never)]
+fn shared(st: &mut State, index: usize, args: u64, opcode: Opcode, jump: bool) -> u32 {
+    execute_opcode::<false>(st, index, args, opcode, jump)
+}
+
 #[inline(always)]
-fn execute_opcode(st: &mut State, index: usize, args: u64, opcode: Opcode, jump: bool) -> u32 {
+fn execute_opcode<const FAST: bool>(
+    st: &mut State, index: usize, args: u64, opcode: Opcode, jump: bool,
+) -> u32 {
     let insn = &Insn::new(
         opcode,
         args as u8,
@@ -223,7 +251,9 @@ fn execute_opcode(st: &mut State, index: usize, args: u64, opcode: Opcode, jump:
         (args >> 32) as u32,
     );
     let base = top_frame(&st.cx.heap.vm.frames).base as usize;
-    let flow = (|| -> Flow {
+    // Keep the opcode constant through the match. An outlined closure forces
+    // every ABI entry to build a capture and dispatch the same opcode again.
+    let flow = 'run: {
         let cx = &mut *st.cx;
         let unit = &*st.unit;
 
@@ -308,10 +338,10 @@ fn execute_opcode(st: &mut State, index: usize, args: u64, opcode: Opcode, jump:
         macro_rules! called {
         ($dispatch:lifetime, $restore:lifetime, $insn:ident => $result:expr) => {{
             match $result {
-                Called::Entered(_) => return Flow::Next(0),
+                Called::Entered(_) => break 'run Flow::Next(0),
 Called::Value(value) => set!($dispatch, $insn.a, value),
                 Called::Threw(throw) => Err(throw),
-                Called::Exit(value) => return Flow::End(Ok(value)),
+                Called::Exit(value) => break 'run Flow::End(Ok(value)),
                 Called::Resume(resume) => break $restore resume,
             }
         }};
@@ -384,38 +414,20 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                         Opcode::ThrowConstAssign => {
                             Err(local_binding_error(cx, unit.resolve(*insn)))
                         }
-                        Opcode::Inc => {
-                            let insn = *insn;
+                        Opcode::Inc | Opcode::IncGetElem | Opcode::Dec => {
                             let x = reg!(insn.b);
+                            let dec = opcode == Opcode::Dec;
                             if let Some(i) = x.as_int32()
-                                && let Some(value) = i.checked_add(1)
+                                && let Some(v) = i.checked_add(if dec { -1 } else { 1 })
                             {
-                                reg!(insn.a) = Value::int32(value);
+                                reg!(insn.a) = Value::int32(v);
                                 break 'dispatch;
                             }
-                            write!('dispatch, insn.a, ops::unary(cx, Unary::Inc, x))
-                        }
-                        Opcode::IncGetElem => {
-                            let insn = *insn;
-                            let x = reg!(insn.b);
-                            if let Some(i) = x.as_int32()
-                                && let Some(value) = i.checked_add(1)
-                            {
-                                reg!(insn.a) = Value::int32(value);
-                                break 'dispatch;
+                            if FAST {
+                                return shared(st, index, args, opcode, jump);
                             }
-                            write!('dispatch, insn.a, ops::unary(cx, Unary::Inc, x))
-                        }
-                        Opcode::Dec => {
-                            let insn = *insn;
-                            let x = reg!(insn.b);
-                            if let Some(i) = x.as_int32()
-                                && let Some(value) = i.checked_sub(1)
-                            {
-                                reg!(insn.a) = Value::int32(value);
-                                break 'dispatch;
-                            }
-                            write!('dispatch, insn.a, ops::unary(cx, Unary::Dec, x))
+                            let op = if dec { Unary::Dec } else { Unary::Inc };
+                            write!('dispatch, insn.a, ops::unary(cx, op, x))
                         }
                         Opcode::Neg | Opcode::Plus | Opcode::ToNumeric | Opcode::BitNot => {
                             let x = reg!(insn.b);
@@ -652,6 +664,7 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                             };
                             let taken = match order(x, y) {
                                 Some(order) => mask & order != 0,
+                                None if FAST => return shared(st, index, args, opcode, jump),
                                 None => {
                                     let (test, when) = jump_of(insn.op);
                                     match test.slow(cx, x, y) {
@@ -664,6 +677,11 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                                 }
                             };
                             if taken {
+                                // Retry numeric back edges before polling. Coercions only
+                                // happen in shared(), so side effects cannot be replayed.
+                                if FAST && (insn.imm as usize) < pc {
+                                    return shared(st, index, args, opcode, jump);
+                                }
                                 branch!('op, insn.imm as usize);
                             }
                             break 'dispatch;
@@ -1088,7 +1106,7 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                                                     };
                                                     cx.heap.vm.frames.push(next_frame);
                                                     cx.heap.vm.top = end;
-                                                    return Flow::Next(0);
+                                                    break 'run Flow::Next(0);
                                                 }
                                                 Err(throw) => {
                                                     match entry_failed(cx, next, throw, false) {
@@ -1160,7 +1178,7 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                                     };
                                 }
                                 match finish_popped_return(cx, frame, value) {
-                                    Returned::Exit(value) => return Flow::End(Ok(value)),
+                                    Returned::Exit(value) => break 'run Flow::End(Ok(value)),
                                     Returned::Resume(resume) => break 'restore resume,
                                 }
                             }
@@ -1173,7 +1191,7 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                         | Opcode::Await => {
                             let frame = current_frame!();
                             match suspend_op(cx, &frame, unit, *insn, pc) {
-                                Ok(Returned::Exit(value)) => return Flow::End(Ok(value)),
+                                Ok(Returned::Exit(value)) => break 'run Flow::End(Ok(value)),
                                 Ok(Returned::Resume(resume)) => break 'restore resume,
                                 Err(throw) => Err(throw),
                             }
@@ -1181,14 +1199,14 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                     }
                 };
                 if let Err(Throw(thrown)) = outcome {
-                    return fault(cx, unit, pc - 1, thrown);
+                    break 'run fault(cx, unit, pc - 1, thrown);
                 }
                 break 'dispatch;
             };
-            return Flow::Restore(resume);
+            break 'run Flow::Restore(resume);
         }
         Flow::Next(pc)
-    })();
+    };
     match flow {
         Flow::Next(pc) if pc == index + 1 => {
             if st.image.inline {
