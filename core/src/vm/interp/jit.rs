@@ -1440,6 +1440,9 @@ impl Cache {
         take(&mut bytes, lengths[0])?;
         let js = core::str::from_utf8(take(&mut bytes, lengths[1])?).ok()?;
         let mut hints = take(&mut bytes, lengths[2])?;
+        // Embedded diagnostics bypass the SD cache reader. Require the same
+        // final policy marker before accepting any coordinates or hints.
+        hints = hints.strip_suffix(b"\x01\0\0\0\xff\x03\0czc\x08\0graph-v3")?;
         take(&mut bytes, lengths[3])?;
         let mut coords = take(&mut bytes, lengths[4])?;
         if !bytes.is_empty() || js.is_empty() {
