@@ -568,15 +568,6 @@ impl Facts {
         if s.starts_with("field.") {
             self.fields = self.fields.saturating_add(1)
         }
-        if s.starts_with("method.") {
-            let loc = s
-                .split('.')
-                .rev()
-                .nth(1)
-                .and_then(|x| x.parse().ok())
-                .unwrap_or(0);
-            self.method = if self.method == 0 { loc } else { u32::MAX };
-        }
         self.ops |= match s {
             "op.add.number" => 1,
             "op.xor.number" => 2,
@@ -1343,6 +1334,34 @@ impl Image {
     }
 }
 
+// Keep only the compact fields used by this JIT. Argument and result
+// descriptions remain in CZC, and never serve as proof of object identity.
+#[derive(Clone, Copy)]
+struct CallHint {
+    site: (u32, u32, u32),
+    target: u32,
+    property: bool,
+    number: bool,
+}
+
+impl CallHint {
+    fn parse(owner: u32, rest: &str) -> Option<Self> {
+        let mut parts = rest.splitn(4, '.');
+        let (row, col) = parts.next()?.split_once(':')?;
+        let site = (owner, row.parse().ok()?, col.parse().ok()?);
+        let form = parts.next()?;
+        let target = parts.next()?.parse().ok()?;
+        let (result, args) = parts.next()?.split_once('\t')?;
+        let number = result == "number";
+        if site.1 == 0 || site.2 == 0 || !args.starts_with('[')
+            || !matches!(form, "new" | "property" | "function" | "element")
+        {
+            return None;
+        }
+        Some(Self { site, target, property: form == "property", number })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     summaries: Vec<Option<Rc<ipa::Summary>>>,
@@ -1350,6 +1369,7 @@ pub(crate) struct Cache {
 
     // (function row in the bundle, line and column in executable JS).
     field_sites: Vec<(u32, u32, u32)>,
+    call_sites: Vec<CallHint>,
     facts: Vec<(u32, String, Facts)>,
     hints: Vec<(u32, String, [u8; 8])>,
     shared: Option<Rc<Vec<u32>>>,
@@ -1391,6 +1411,12 @@ impl Cache {
             return;
         }
         if slot == 0 && self.mode >= 8 {
+            if let Some(rest) = kind.strip_prefix("call.") {
+                if let Some(site) = CallHint::parse(line, rest) {
+                    self.call_sites.push(site);
+                }
+                return;
+            }
             if let Some(rest) = kind.strip_prefix("field.") {
                 // Older function-wide hints have no site. Use the ordinary IC.
                 let Some((pos, _)) = rest.split_once('.') else { return };
@@ -1442,7 +1468,7 @@ impl Cache {
         let mut hints = take(&mut bytes, lengths[2])?;
         // Embedded diagnostics bypass the SD cache reader. Require the same
         // final policy marker before accepting any coordinates or hints.
-        hints = hints.strip_suffix(b"\x01\0\0\0\xff\x03\0czc\x08\0graph-v3")?;
+        hints = hints.strip_suffix(b"\x01\0\0\0\xff\x03\0czc\x08\0graph-v4")?;
         take(&mut bytes, lengths[3])?;
         let mut coords = take(&mut bytes, lengths[4])?;
         if !bytes.is_empty() || js.is_empty() {
@@ -1470,8 +1496,20 @@ impl Cache {
             self.record_hint(line, name, slot, kind);
         }
         self.field_sites.sort_unstable();
+        self.call_sites.sort_unstable_by_key(|h| h.site);
         Some(js)
     }
+    fn call_hint(&self, owner: u32, u: &CodeUnit, pc: usize) -> Option<CallHint> {
+        let (row, col) = u.position(pc as u32)?;
+        let key = (owner, row, col);
+        let i = self.call_sites.partition_point(|h| h.site < key);
+        let h = *self.call_sites.get(i)?;
+        if h.site != key || self.call_sites.get(i + 1).is_some_and(|next| next.site == key) {
+            return None;
+        }
+        Some(h)
+    }
+
     fn mapped_row(&self, pos: Option<(u32, u32)>) -> u32 {
         let Some(p) = pos else { return 0 };
         if self.coords.is_empty() {
@@ -1526,6 +1564,18 @@ impl Cache {
             .find(|e| e.0 == line && (u.debug_name.is_empty() || e.1.as_str() == &*u.debug_name))
             .map(|e| e.2)
             .unwrap_or_default();
+        // The arithmetic stub still has a single patch slot per function.
+        // Choose by exact PC, then keep all runtime guards in Wide::learn.
+        if self.mode >= 10 && !self.call_sites.is_empty() {
+            let mut sites = u.code.iter().enumerate().filter(|(_, i)| i.op == Opcode::CallMethod);
+            if let Some((pc, _)) = sites.next()
+                && sites.next().is_none()
+                && let Some(h) = self.call_hint(line, u, pc)
+                && h.property && h.number && h.target != 0
+            {
+                facts.method = h.target;
+            }
+        }
         facts.original = line;
         let img = Rc::new(Image::build(
             u,
