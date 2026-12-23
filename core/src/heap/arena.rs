@@ -17,7 +17,8 @@ use super::gc::Room;
 /// A record stored in an [`Arena`].
 pub trait Record {
     /// Only records with a base borrowed by native code need to revoke it.
-    fn before_reallocation() {}
+    fn after_relocation() {}
+    const HEADER: bool = false;
 
     /// The poison value written over a freed slot. It must own no heap memory.
     fn vacant() -> Self;
@@ -180,8 +181,11 @@ impl<T: Record> Arena<T> {
             let unit = mem::size_of::<T>().max(1);
             let old = self.records.capacity();
             let capacity = room.grown_capacity(old, old + 1, unit);
-            T::before_reallocation();
+            let old_base = self.records.as_ptr().addr();
             self.records.reserve_exact(capacity - old);
+            if self.records.as_ptr().addr() != old_base {
+                T::after_relocation();
+            }
             let words = self.records.capacity().div_ceil(64);
             self.live.reserve_exact(words - self.live.len());
             self.marks.reserve_exact(words - self.marks.len());
@@ -418,8 +422,14 @@ impl<T: Record> Arena<T> {
         #[cfg(feature = "gc-stress")]
         self.quarantine.truncate(words);
         self.cursor = self.cursor.min(words);
-        T::before_reallocation();
+        if T::HEADER && room.retain_fields {
+            return;
+        }
+        let old_base = self.records.as_ptr().addr();
         self.records.shrink_to(target);
+        if self.records.as_ptr().addr() != old_base {
+            T::after_relocation();
+        }
         let words = self.records.capacity().div_ceil(64);
         self.live.shrink_to(words);
         self.marks.shrink_to(words);

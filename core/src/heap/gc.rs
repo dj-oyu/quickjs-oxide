@@ -183,6 +183,7 @@ pub struct Room {
     threshold: usize,
     /// Capacity growth is independent of the collection trigger.
     pub(crate) compact_growth: bool,
+    pub(super) retain_fields: bool,
 }
 
 impl Room {
@@ -192,6 +193,7 @@ impl Room {
             left: isize::MAX,
             threshold: usize::MAX,
             compact_growth: false,
+            retain_fields: false,
         }
     }
 
@@ -202,6 +204,7 @@ impl Room {
             left: left.min(isize::MAX as usize) as isize,
             threshold,
             compact_growth: false,
+            retain_fields: false,
         }
     }
 
@@ -273,6 +276,12 @@ pub struct GcState {
 pub const DEFAULT_MIN_HEAP: usize = 1 << 20;
 
 impl GcState {
+    /// Keep object headers and value storage available for reuse after sweep.
+    /// Does not change the collection trigger or release already reserved bytes.
+    pub fn set_retain_field_capacity(&mut self, enabled: bool) {
+        self.room.retain_fields = enabled;
+    }
+
     pub(super) fn workspace_bytes(&self) -> usize {
         use super::report::storage;
         storage(&self.mark_stack)

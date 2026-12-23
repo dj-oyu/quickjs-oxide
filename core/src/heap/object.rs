@@ -211,7 +211,8 @@ impl ObjectHeader {
 }
 
 impl Record for ObjectHeader {
-    fn before_reallocation() {
+    const HEADER: bool = true;
+    fn after_relocation() {
         super::epoch::invalidate_fields();
     }
 
