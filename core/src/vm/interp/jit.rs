@@ -1088,7 +1088,15 @@ impl Image {
         mode: u8,
         shared: Option<&Rc<Vec<u32>>>,
         facts: Facts,
+        sites: &[(u32, u32, u32)],
     ) -> Self {
+        // No hint lookup on the execution path. Both native consumers
+        // must agree on the very same GetField, even for repeated keys.
+        let hinted = |pc: usize| {
+            unit.position(pc as u32).is_some_and(|(row, col)| {
+                sites.binary_search(&(facts.original, row, col)).is_ok()
+            })
+        };
         let wide = Wide::new(unit, facts, mode);
         let inline = matches!(mode, 4 | 6 | 7..=15);
         let direct = matches!(mode, 5 | 6 | 7..=15);
@@ -1197,7 +1205,10 @@ impl Image {
                 }
             }
             if let Some(w) = &wide {
-                if scalar.is_none() && mode >= 14 && !w.access.is_empty() {
+                if scalar.is_none() && mode >= 14 && !w.access.is_empty()
+                    && unit.code.get(pc + 3).is_some_and(|i| i.op == Opcode::GetField)
+                    && hinted(pc + 3)
+                {
                     a.invariant(unit, pc, w)
                 }
                 a.specialize(pc, unit, w);
@@ -1225,7 +1236,7 @@ impl Image {
                         .iter()
                         .find(|k| k.op == Opcode::CallMethod)
                         .is_some_and(|k| k.b.checked_add(1) == Some(i.a));
-                let fixed = !callee && wide.as_ref().is_some_and(|w| !w.access.is_empty());
+                let fixed = !callee && wide.as_ref().is_some_and(|w| !w.access.is_empty()) && hinted(pc);
                 if fixed {
                     a.slot_fast(i, pc, wide.as_ref().unwrap());
                 }
@@ -1336,6 +1347,8 @@ pub(crate) struct Cache {
     summaries: Vec<Option<Rc<ipa::Summary>>>,
     coords: Vec<((u32, u32), u32)>,
 
+    // (function row in the bundle, line and column in executable JS).
+    field_sites: Vec<(u32, u32, u32)>,
     facts: Vec<(u32, String, Facts)>,
     hints: Vec<(u32, String, [u8; 8])>,
     shared: Option<Rc<Vec<u32>>>,
@@ -1377,6 +1390,14 @@ impl Cache {
             return;
         }
         if slot == 0 && self.mode >= 8 {
+            if let Some(rest) = kind.strip_prefix("field.") {
+                // Older function-wide hints have no site. Use the ordinary IC.
+                let Some((pos, _)) = rest.split_once('.') else { return };
+                let Some((row, col)) = pos.split_once(':') else { return };
+                let (Ok(row), Ok(col)) = (row.parse::<u32>(), col.parse::<u32>()) else { return };
+                if row == 0 || col == 0 { return; }
+                self.field_sites.push((line, row, col));
+            }
             if let Some(e) = self.facts.iter_mut().find(|e| e.0 == line && e.1 == name) {
                 e.2.note(kind);
             } else {
@@ -1444,6 +1465,7 @@ impl Cache {
             }
             self.record_hint(line, name, slot, kind);
         }
+        self.field_sites.sort_unstable();
         Some(js)
     }
     fn mapped_row(&self, pos: Option<(u32, u32)>) -> u32 {
@@ -1508,6 +1530,7 @@ impl Cache {
             self.mode,
             self.shared.as_ref(),
             facts,
+            &self.field_sites,
         ));
         if img.wide.as_ref().is_some_and(|w| w.method.is_some()) {
             self.bytes += 512;
