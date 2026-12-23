@@ -785,6 +785,9 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                                         break 'dispatch;
                                     }
                                 }
+                                if FAST {
+                                    return shared(st, index, args, opcode, jump);
+                                }
                                 let result = property::get_computed(cx, object, key);
                                 write!('dispatch, insn.a, result)
                             }
@@ -833,6 +836,9 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                                             break 'dispatch;
                                         }
                                     }
+                                }
+                                if FAST {
+                                    return shared(st, index, args, opcode, jump);
                                 }
                                 ops::to_property_key(cx, key).and_then(|key| {
                                     property::set(cx, object, key, value, unit.has(flags::STRICT))

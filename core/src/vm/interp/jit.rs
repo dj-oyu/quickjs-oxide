@@ -60,45 +60,35 @@ fn fault(cx: &mut Cx, unit: &CodeUnit, pc: usize, thrown: Value) -> Flow {
     }
 }
 
-// Fuse three array destructuring steps. Keep all original labels
-// for other control-flow entries. Never partially consume a failed group.
+// Fuse a complete three-element binding. Until all guards pass, leave the
+// iterator record untouched so the original IterStart can run exactly once.
 extern "C" fn unpack3(st: &mut State, pc: usize, _: u64) -> u32 {
-    let code = &st.unit.code[pc..pc + 6];
+    let code = &st.unit.code[pc + 1..pc + 7];
     let base = top_frame(&st.cx.heap.vm.frames).base as usize;
+    let value = st.cx.heap.vm.registers[base + st.unit.code[pc].b as usize];
+    if !super::super::iter::is_pristine_array(st.cx, value) {
+        return 0;
+    }
     let h = &mut *st.cx.heap;
-    let r = base + code[0].b as usize;
-    let regs = &h.vm.registers;
-    if !regs[r + 1].is_empty() {
+    let header = h.header(value.as_object().unwrap());
+    if header.payload < 3 {
         return 0;
     }
-    let Some(array) = regs[r].as_object() else {
-        return 0;
-    };
-    let Some(start) = regs[r + 2].as_int32() else {
-        return 0;
-    };
-    if !(0..=i32::MAX - 3).contains(&start) {
-        return 0;
-    }
-    // Check the whole dense span once, including the array's logical length.
-    let header = h.header(array);
-    let start_index = start as usize;
-    if header.kind == ObjectKind::Array && start_index + 3 > header.payload as usize {
-        return 0;
-    }
-    let Some(values) = h.values.slice(header.elements()).get(start_index..start_index + 3) else {
+    let Some(values) = h.values.slice(header.elements()).get(..3) else {
         return 0;
     };
     if values.iter().any(|x| x.is_empty()) {
         return 0;
     }
+    h.ics.count_iteration(true);
     let regs = &mut h.vm.registers;
+    let r = base + code[0].b as usize;
+    regs[r..r + 3].copy_from_slice(&[value, Value::EMPTY, Value::int32(3)]);
     for j in 0..3 {
         regs[base + code[j * 2].a as usize] = values[j];
         regs[base + code[j * 2].c as usize] = Value::FALSE;
         regs[base + code[j * 2 + 1].a as usize] = values[j];
     }
-    regs[r + 2] = Value::int32(start + 3);
     st.refresh();
     1
 }
@@ -1192,21 +1182,22 @@ impl Image {
                 continue;
             }
             if inline
-                && i.op == Opcode::IterNext
-                && let Some(group) = unit.code.get(pc..pc + 6)
-                && group.chunks_exact(2).all(|pair| {
+                && i.op == Opcode::IterStart && i.imm == 0
+                && let Some(close) = unit.code.get(pc + 7)
+                && close.op == Opcode::IterClose && close.a == i.a
+                && unit.code[pc + 1..pc + 7].chunks_exact(2).all(|pair| {
                     let (step, mv) = (pair[0], pair[1]);
                     step.op == Opcode::IterNext
-                        && step.b == i.b
+                        && step.b == i.a
                         && step.a != step.c
                         && mv.op == Opcode::Mov
                         && mv.b == step.a
                         && [step.a, step.c, mv.a]
                             .iter()
-                            .all(|&x| x < i.b || x - i.b > 2)
+                            .all(|&x| x < i.a || x - i.a > 2)
                 })
             {
-                a.call(unpack3, pc, 0, Some(pc + 6));
+                a.call(unpack3, pc, 0, Some(pc + 8));
             }
             for (id, plan) in plans.iter().enumerate() {
                 if pc == plan.start {
@@ -1398,7 +1389,7 @@ pub(crate) struct Cache {
     pub(crate) proof: [usize; 4],
     pub(crate) mask: u8,
     pub(crate) count: [usize; 5],
-    images: alloc::collections::BTreeMap<(u32, u8), (Option<Weak<CodeUnit>>, Rc<Image>)>,
+    images: crate::heap::hash::FxHashMap<(u32, u8), (Option<Weak<CodeUnit>>, Rc<Image>)>,
     pub(crate) fast: bool,
     #[cfg(feature = "oracle")]
     pub(crate) oracle: bool,
@@ -1543,6 +1534,7 @@ impl Cache {
 }
 
 impl Cache {
+    #[inline]
     fn get(&mut self, id: CodeUnitId, u: &UnitRef) -> Rc<Image> {
         let key = (id.index(), self.mask);
         if let Some((weak, img)) = self.images.get(&key)
@@ -1553,6 +1545,11 @@ impl Cache {
             self.hits += 1;
             return img.clone();
         }
+        self.build_image(key, u)
+    }
+
+    #[cold]
+    fn build_image(&mut self, key: (u32, u8), u: &UnitRef) -> Rc<Image> {
         let guard = match u {
             UnitRef::Dynamic(rc) => Some(Rc::downgrade(rc)),
             UnitRef::Static(_) => None,
