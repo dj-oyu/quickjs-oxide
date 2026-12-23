@@ -15,6 +15,7 @@ use alloc::rc::Weak;
 use core::cell::RefCell;
 mod batch;
 pub(super) mod ctor;
+pub(crate) use ctor::inline_fields;
 mod flow;
 mod integer;
 mod ipa;
@@ -1044,11 +1045,13 @@ impl Asm {
         true
     }
     fn imm(&mut self, r: u32, n: u64) {
-        self.words.push(0xd2800000 | ((n as u32 & 65535) << 5) | r);
-        for i in 1..4 {
+        // MOVZ clears every other halfword. Start at the first nonzero one.
+        let mut op = 0xd2800000 | r;
+        for i in 0..4 {
             let part = (n >> (16 * i)) as u32 & 65535;
-            if part != 0 {
-                self.words.push(0xf2800000 | i << 21 | part << 5 | r)
+            if part != 0 || (i == 0 && n == 0) {
+                self.words.push(op | i << 21 | part << 5);
+                op = 0xf2800000 | r; // MOVK
             }
         }
     }
@@ -1059,17 +1062,24 @@ impl Asm {
     // x19 holds State, w0 returns fall-through / taken / frame transfer.
     // Long jumps use B, keeping conditional offsets local.
     fn call(&mut self, helper: Helper, pc: usize, args: u64, target: Option<usize>) {
-        self.words.push(0xaa1303e0); // mov x0,x19
         self.imm(1, pc as u64);
         self.imm(2, args);
-        self.imm(16, helper as usize as u64);
-        self.words.push(0xd63f0200); // blr x16
+        self.helper(helper as usize);
         if let Some(to) = target {
             self.words.extend([0x7100041f, 0x54000041]); // cmp w0,1; b.ne +8
             self.branch(to);
         }
-        self.words.push(0x34000040); // cbz w0,+8
-        self.branch(self.exit);
+        // Reuse a nearby B exit. CBNZ reaches back at most 2^18 words.
+        if let Some(&(at, target)) = self.patches.last()
+            && target == self.exit
+            && self.words.len() - at <= 1 << 18
+        {
+            let offset = at.wrapping_sub(self.words.len()) as u32 & 0x7ffff;
+            self.words.push(0x35000000 | offset << 5);
+        } else {
+            self.words.push(0x34000040); // cbz w0,+8
+            self.branch(self.exit);
+        }
     }
 }
 impl Image {
@@ -1081,6 +1091,7 @@ impl Image {
         shared: Option<&Rc<Vec<u32>>>,
         facts: Facts,
         sites: &[(u32, u32, u32)],
+        trim_code: bool,
     ) -> Self {
         // No hint lookup on the execution path. Both native consumers
         // must agree on the very same GetField, even for repeated keys.
@@ -1233,18 +1244,10 @@ impl Image {
                     a.slot_fast(i, pc, wide.as_ref().unwrap());
                 }
                 // AAPCS64 returns the guarded source and destination in x0,x1.
-                a.words.push(0xaa1303e0);
                 a.imm(1, operands);
-                a.imm(
-                    16,
-                    if fixed {
-                        opt::fixed as *const ()
-                    } else {
-                        opt::own as *const ()
-                    } as usize as u64,
-                );
-                a.words
-                    .extend([0xd63f0200, 0xb4000080, 0xf9400009, 0xf9000029]);
+                let lookup = if fixed { opt::fixed } else { opt::own };
+                a.helper(lookup as usize);
+                a.words.extend([0xb4000080, 0xf9400009, 0xf9000029]);
                 a.branch(pc + 1);
             }
             if direct && hints.iter().any(|&k| k != 0) && i.op == Opcode::Return {
@@ -1277,6 +1280,10 @@ impl Image {
             let diff = labels[pc] as i64 - at as i64;
             assert!((-(1 << 25)..1 << 25).contains(&diff));
             a.words[at] = 0x14000000 | (diff as u32 & 0x03ffffff);
+        }
+        // Release assembler growth slack before computing relative addresses.
+        if trim_code {
+            a.words.shrink_to_fit();
         }
         if let Some(w) = &wide {
             w.relocate(&mut a.words);
@@ -1585,6 +1592,7 @@ impl Cache {
             self.shared.as_ref(),
             facts,
             &self.field_sites,
+            self.mode == 15 && !self.call_sites.is_empty(),
         ));
         if img.wide.as_ref().is_some_and(|w| w.method.is_some()) {
             self.bytes += 512;

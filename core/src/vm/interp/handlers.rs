@@ -1108,6 +1108,17 @@ Called::Value(value) => set!($dispatch, $insn.a, value),
                                 } else {
                                     Callee::NotCallable
                                 };
+                                // The property read has already resolved the actual function.
+                                // Only primitive operands can skip the native call and its roots.
+                                if method && insn.c == 1
+                                    && matches!(target, Callee::Native(Native::StringCharCodeAt))
+                                    && let Some(s) = this.as_string()
+                                    && let Some(index) = cx.heap.vm.registers[base + at + 1].as_int32()
+                                {
+                                    let value = crate::builtins::code_unit_at(cx, s, f64::from(index));
+                                    cx.heap.vm.registers[base + at] = this;
+                                    set!('dispatch, insn.a, value);
+                                }
                                 invoke::<false, false>(
                                     cx,
                                     unit,

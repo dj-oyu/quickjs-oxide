@@ -302,11 +302,17 @@ pub(super) fn char_code_at(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         Some(position) => f64::from(position),
         None => integer(cx, position)?,
     };
+    Ok(code_unit_at(cx, string, position))
+}
+
+/// After ToString and ToIntegerOrInfinity, this cannot allocate or call JS.
+#[inline]
+pub(crate) fn code_unit_at(cx: &Cx<'_>, string: StringId, position: f64) -> Value {
     let repr = &cx.heap.string(string).repr();
     if position < 0.0 || position >= repr.len() as f64 {
-        return Ok(Value::number(f64::NAN));
+        return Value::number(f64::NAN);
     }
-    Ok(Value::int32(i32::from(repr.unit(position as usize))))
+    Value::int32(i32::from(repr.unit(position as usize)))
 }
 
 pub(super) fn code_point_at(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {

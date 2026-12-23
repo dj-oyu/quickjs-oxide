@@ -555,6 +555,9 @@ fn run_initializer(cx: &mut Cx<'_>, initializer: ObjectId, receiver: Value) -> R
             cx.heap
                 .bytecode_unit(crate::value::BytecodeId(record.bytecode)),
         );
+        if super::interp::jit::inline_fields(cx, &unit, receiver) {
+            return Ok(());
+        }
         if unit.has(flags::BRAND)
             && record.home_object != NONE
             && let Some(target) = receiver.as_object()

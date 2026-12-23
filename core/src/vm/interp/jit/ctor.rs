@@ -37,21 +37,25 @@ pub(super) fn group(u: &CodeUnit, pc: usize) -> Option<usize> {
 // A cached transition proves that each key is absent and the new slot
 // is a default data property. No prototype mutation or user code here.
 fn reserve_fields(st: &mut State, pc: usize, end: usize) -> Option<(ObjectId,u32)> {
-    use crate::heap::object::flags as obj;
-    use crate::heap::atom::KeyKind;
     let h = &mut *st.cx.heap;
     let base = top_frame(&h.vm.frames).base as usize;
     let target = h.vm.registers[base].as_object()?;
+    reserve_pairs(h, target, &st.unit, &st.unit.code[pc..end])
+}
+
+fn reserve_pairs(h: &mut Heap, target: ObjectId, unit: &CodeUnit, pairs: &[Insn]) -> Option<(ObjectId,u32)> {
+    use crate::heap::object::flags as obj;
+    use crate::heap::atom::KeyKind;
     let header = *h.header(target);
-    let count = ((end-pc)/2) as u32;
+    let count = (pairs.len()/2) as u32;
     if header.kind!=ObjectKind::Ordinary || !header.has(obj::EXTENSIBLE)
         || header.flags & (obj::DICTIONARY|obj::USED_AS_PROTOTYPE)!=0 {return None}
     let mut shape=header.shape;
     let first=h.shape(shape).width;
     if first+count>header.slots().len {return None}
-    for pair in st.unit.code[pc..end].chunks_exact(2) {
+    for pair in pairs.chunks_exact(2) {
         if pair[0].a==0 {return None}
-        let key=st.unit.resolve(pair[1]).key();
+        let key=unit.resolve(pair[1]).key();
         if matches!(key.kind(),KeyKind::Index(_)){return None}
         shape=h.shape(shape).transitions.find(key,PropertyFlags::DEFAULT)?;
     }
@@ -60,6 +64,54 @@ fn reserve_fields(st: &mut State, pc: usize, end: usize) -> Option<(ObjectId,u32
     for j in 0..count {h.set_slot(target,first+j,Value::UNDEFINED)}
     h.objects.get_mut(target.index()).shape=shape;
     Some((target,first))
+}
+
+// Inline only an entire straight-line initializer with immediate values.
+// Validate the complete body and shape chain before changing the receiver.
+// No allocation, calls or safepoints between publishing the shape and stores.
+pub(crate) fn inline_fields(cx: &mut Cx, u: &CodeUnit, receiver: Value) -> bool {
+    use Opcode::*;
+    if cx.heap.vm.jit.mode != 15 || u.has(flags::BRAND | flags::ASYNC | flags::GENERATOR)
+        || !u.handlers().is_empty() || u.spill_slots != 0
+        || cx.heap.vm.poll <= 1 || cx.heap.vm.frameless_native
+        || cx.heap.vm.top as usize + u.register_count as usize + SPAN > cx.heap.vm.registers.len()
+    {
+        return false;
+    }
+    let Some(target) = receiver.as_object() else { return false };
+    let pairs = match &u.code[..] {
+        [pairs @ .., ret] if ret.op == ReturnUndefined => pairs,
+        [pairs @ .., load, ret] if load.op == LoadUndefined && ret.op == Return && ret.a == load.a => pairs,
+        _ => return false,
+    };
+    if pairs.is_empty() || pairs.len() % 2 != 0 {
+        return false;
+    }
+    for pair in pairs.chunks_exact(2) {
+        let (load, set) = (pair[0], pair[1]);
+        if !matches!(load.op, LoadUndefined | LoadNull | LoadTrue | LoadFalse | LoadInt)
+            || load.a == 0 || set.op != DefineField || set.a != 0 || set.b != load.a
+        {
+            return false;
+        }
+    }
+    if !cx.heap.vm.enter_native() {
+        return false;
+    }
+    cx.heap.vm.leave_native();
+    let Some((_, first)) = reserve_pairs(cx.heap, target, u, pairs) else { return false };
+    cx.heap.vm.poll -= 1;
+    for (j, pair) in pairs.chunks_exact(2).enumerate() {
+        let value = match pair[0].op {
+            LoadNull => Value::NULL,
+            LoadTrue => Value::TRUE,
+            LoadFalse => Value::FALSE,
+            LoadInt => Value::int32(pair[0].int()),
+            _ => Value::UNDEFINED,
+        };
+        cx.heap.set_slot(target, first + j as u32, value);
+    }
+    true
 }
 
 fn make(st:&mut State,pc:usize,end:usize)->Result<u32,(usize,Throw)>{

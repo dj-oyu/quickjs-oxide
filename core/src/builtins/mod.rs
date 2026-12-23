@@ -37,6 +37,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod string;
+pub(crate) use string::code_unit_at;
 mod symbol;
 pub(crate) mod test262;
 mod typed_array;
