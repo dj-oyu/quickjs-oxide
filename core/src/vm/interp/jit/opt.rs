@@ -51,7 +51,7 @@ pub(super) extern "C" fn fixed(st:&mut State,args:u64)->Access {
     }
     let offset=e.w2;
     if w.level>=12 {
-        w.access[index].data.set([ABI_EPOCH.load(core::sync::atomic::Ordering::Relaxed),
+        w.access[index].data.set([FIELD_EPOCH.load(core::sync::atomic::Ordering::Relaxed),
             heap.objects.jit_base(),heap.values.jit_base(),h.shape.0 as u64|((offset as u64)<<32)]);
     }
     Access(heap.values.slot_ptr(h.slots_start+offset),unsafe{regs.as_mut_ptr().add(args as u8 as usize)})

@@ -455,7 +455,7 @@ impl Heap {
 
     /// A full collection.
     pub fn collect(&mut self) {
-        crate::heap::buffer::invalidate_abi();
+        super::epoch::before_collection();
         let start = crate::clock::Stopwatch::start(self.gc.clock);
         let before = self.used_bytes();
         self.mark_from_roots();

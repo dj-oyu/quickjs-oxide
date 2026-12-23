@@ -342,7 +342,8 @@ impl Asm {
     }
 }
 
-use crate::heap::buffer::{ABI_EPOCH, ElementKind, Store};
+use crate::heap::buffer::{ElementKind, Store};
+use crate::heap::epoch::{BUFFER_EPOCH, FIELD_EPOCH, ID_EPOCH};
 use alloc::boxed::Box;
 use core::cell::Cell;
 
@@ -505,7 +506,7 @@ fn bind(st: &mut State, saved: &Saved, frame: &Frame) {
         return;
     };
     let data = [dest, lhs.as_ptr() as usize, rhs.as_ptr() as usize];
-    let epoch = ABI_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
+    let epoch = BUFFER_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
     b.slot.set(Site {
         epoch,
         keys,
@@ -532,7 +533,7 @@ impl Asm {
         self.imm(9, site.as_ptr() as usize as u64);
         self.words
             .extend([0xf940026a, 0x9100014a | ((i.b as u32 * 8) << 10)]);
-        self.imm(11, core::ptr::addr_of!(ABI_EPOCH) as u64);
+        self.imm(11, core::ptr::addr_of!(BUFFER_EPOCH) as u64);
         self.imm(4, native_poll as *const () as usize as u64);
         let fragment = self.words.len();
         for bytes in include_bytes!(concat!(env!("OUT_DIR"), "/abi.bin")).chunks_exact(4) {
@@ -615,7 +616,7 @@ impl Asm {
         self.imm(11, Value::object(crate::ObjectId(0)).bits() >> 48);
         self.int_guard(9, fail);
         self.imm(13, w.access[i.c as usize].data.as_ptr() as u64);
-        self.imm(10, core::ptr::addr_of!(ABI_EPOCH) as u64);
+        self.imm(10, core::ptr::addr_of!(FIELD_EPOCH) as u64);
         self.words
             .extend([0xf940014a, 0xa94035ac & !0x7c00 | (14 << 10), 0xeb0a019f]); // ldp x12,x14,[x13]
         self.cond(fail, 1);
@@ -799,7 +800,7 @@ impl Wide {
         }
         let Some(w) = &callee.wide else { return };
         let key = [
-            ABI_EPOCH.load(core::sync::atomic::Ordering::Relaxed),
+            ID_EPOCH.load(core::sync::atomic::Ordering::Relaxed),
             Value::object(frame.function).bits(),
         ];
         if m.key.get() == key {
@@ -976,7 +977,7 @@ impl Asm {
         }
         let mut fail = vec![];
         self.imm(9, m.key.as_ptr() as usize as u64);
-        self.imm(10, core::ptr::addr_of!(ABI_EPOCH) as u64);
+        self.imm(10, core::ptr::addr_of!(ID_EPOCH) as u64);
         self.words.extend([0xa940352c, 0xf940014a, 0xeb0a019f]); // ldp x12,x13,[x9]; cmp epoch
         self.cond(&mut fail, 1);
         self.words.push(0xf940026e); // ldr x14,[x19]

@@ -211,6 +211,10 @@ impl ObjectHeader {
 }
 
 impl Record for ObjectHeader {
+    fn before_reallocation() {
+        super::epoch::invalidate_fields();
+    }
+
     fn vacant() -> Self {
         ObjectHeader::new(
             ObjectKind::Free,

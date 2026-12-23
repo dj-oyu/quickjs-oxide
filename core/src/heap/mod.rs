@@ -11,6 +11,7 @@ pub mod atom;
 pub mod bigint;
 pub mod buffer;
 pub mod code;
+pub(crate) mod epoch;
 pub mod gc;
 pub(crate) mod growth;
 pub(crate) mod hash;
