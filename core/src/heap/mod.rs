@@ -1595,7 +1595,17 @@ impl Heap {
     }
 
     pub fn property_key_units(&mut self, units: &[u16]) -> Result<PropertyKey, HeapError> {
-        self.key_for_repr(StringRepr::from_units(units))
+        if let Some(key) = string::array_index(units.len(), units.iter().copied())
+            .and_then(PropertyKey::index)
+        {
+            return Ok(key);
+        }
+        let hash = string::content_hash(units.iter().copied());
+        if let Some(id) = self.atoms.find_units(&self.strings, units, hash) {
+            self.retain_atom(id);
+            return Ok(PropertyKey::atom(id));
+        }
+        self.insert_atom(StringRepr::from_units(units), hash).map(PropertyKey::atom)
     }
 
     /// [`Self::property_key`] for the Latin-1 string `bytes`.

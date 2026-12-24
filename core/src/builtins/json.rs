@@ -4,7 +4,8 @@
 //! `SerializeJSONProperty` over the internal methods, so proxies, getters and
 //! `toJSON` are observed in spec order.
 
-use alloc::borrow::ToOwned;
+use alloc::borrow::{Cow, ToOwned};
+use crate::heap::string::StringRepr;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -123,7 +124,7 @@ fn heap_failure(cx: &mut Cx<'_>, error: HeapError) -> Failure {
     Failure::Throw(error::heap_error(cx, error))
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u16> {
         self.units.get(self.cursor).copied()
     }
@@ -336,7 +337,7 @@ impl Parser<'_> {
                         while self.peek().is_some_and(is_identifier_continue) {
                             self.cursor += 1;
                         }
-                        self.units[start..self.cursor].to_vec()
+                        Cow::Borrowed(&self.units[start..self.cursor])
                     }
                     Some(unit) if unit >= 0x80 => return self.syntax("unexpected character"),
                     None => return self.syntax("expecting property name"),
@@ -415,10 +416,22 @@ impl Parser<'_> {
         Ok((value, record))
     }
 
-    fn string(&mut self) -> Parsed<Vec<u16>> {
+    fn string(&mut self) -> Parsed<Cow<'a, [u16]>> {
         let separator = self.peek().unwrap_or(0x22);
         self.cursor += 1;
-        let mut output = Vec::new();
+        // Borrow the unescaped span. On the first escape, continue with
+        // the existing decoder, retaining source offsets for the reviver.
+        let start = self.cursor;
+        while let Some(unit) = self.peek() {
+            if self.is_invalid(self.cursor) || unit < 0x20 || unit == 0x5c {
+                break;
+            }
+            self.cursor += 1;
+            if unit == separator {
+                return Ok(Cow::Borrowed(&self.units[start..self.cursor - 1]));
+            }
+        }
+        let mut output = self.units[start..self.cursor].to_vec();
         loop {
             let Some(unit) = self.peek() else {
                 return self.syntax("Unexpected end of JSON input");
@@ -428,7 +441,7 @@ impl Parser<'_> {
             }
             self.cursor += 1;
             match unit {
-                _ if unit == separator => return Ok(output),
+                _ if unit == separator => return Ok(Cow::Owned(output)),
                 0x00..=0x1f => {
                     return self
                         .syntax_at("Bad control character in string literal", self.cursor - 1);
@@ -884,6 +897,8 @@ pub(super) fn is_raw_json(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
 struct Serializer {
     replacer: Option<Value>,
     keys: Option<Vec<PropertyKey>>,
+    // Reuse storage across siblings, never cache unrooted keys or shape IDs.
+    spare_keys: Vec<PropertyKey>,
     gap: Vec<u16>,
     indent: Vec<u16>,
     /// The containers being serialized, for the cycle check.
@@ -921,6 +936,7 @@ pub(super) fn stringify(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
     let mut serializer = Serializer {
         replacer: None,
         keys: None,
+        spare_keys: Vec::new(),
         gap: Vec::new(),
         indent: Vec::new(),
         stack: Default::default(),
@@ -1007,6 +1023,13 @@ fn gap(cx: &mut Cx<'_>, space: Value) -> Result<Vec<u16>, Throw> {
     Ok(Vec::new())
 }
 
+impl core::fmt::Write for Serializer {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.text(text);
+        Ok(())
+    }
+}
+
 impl Serializer {
     fn text(&mut self, text: &str) {
         self.out.extend(text.encode_utf16());
@@ -1054,6 +1077,12 @@ impl Serializer {
             let Some(member) = member else {
                 let level = levels.pop().expect("a level");
                 self.close(cx, &level);
+                if let Some(mut keys) = level.keys
+                    && keys.capacity() > self.spare_keys.capacity()
+                {
+                    keys.clear();
+                    self.spare_keys = keys;
+                }
                 continue;
             };
             let level = levels.last_mut().expect("a level");
@@ -1070,8 +1099,7 @@ impl Serializer {
             self.separator();
             if is_object {
                 let name = super::object::key_string(cx, member)?;
-                let units = ops::units(cx.heap, name.as_string().unwrap());
-                quote(&mut self.out, &units);
+                quote(&mut self.out, cx.heap.string(name.as_string().unwrap()).repr());
                 self.out.push(0x3a);
                 if !self.gap.is_empty() {
                     self.out.push(0x20);
@@ -1142,8 +1170,7 @@ impl Serializer {
                         .map_err(|error| error::heap_error(cx, error))?;
                     let raw = internal::get(cx, object, key, value)?;
                     let raw = ops::to_string(cx, raw)?;
-                    let units = ops::units(cx.heap, raw.as_string().unwrap());
-                    self.out.extend(units);
+                    self.out.extend(cx.heap.string(raw.as_string().unwrap()).repr().units());
                     return Ok(Prepared::Done(true));
                 }
                 _ => {}
@@ -1158,12 +1185,14 @@ impl Serializer {
                 "false"
             }),
             Kind::String => {
-                let units = ops::units(cx.heap, value.as_string().unwrap());
-                quote(&mut self.out, &units);
+                quote(&mut self.out, cx.heap.string(value.as_string().unwrap()).repr());
             }
             Kind::Int32 | Kind::Number => {
                 let number = value.as_f64().unwrap();
-                if number.is_finite() {
+                if let Some(integer) = number::safe_integer(number) {
+                    use core::fmt::Write;
+                    write!(self, "{integer}").unwrap();
+                } else if number.is_finite() {
                     let text = number::to_string(number);
                     self.text(&text);
                 } else {
@@ -1205,6 +1234,10 @@ impl Serializer {
         } else {
             let keys = match &self.keys {
                 Some(keys) => keys.clone(),
+                None if cx.heap.plain_enumerable_keys(object, &mut self.spare_keys) => {
+                    internal::root_keys(cx, &self.spare_keys);
+                    core::mem::take(&mut self.spare_keys)
+                }
                 None => internal::enumerable_own_keys(cx, object)?,
             };
             (Some(keys), 0)
@@ -1243,16 +1276,22 @@ impl Serializer {
 }
 
 /// `QuoteJSONString`: lone surrogates and control characters escaped.
-fn quote(out: &mut Vec<u16>, units: &[u16]) {
+fn quote(out: &mut Vec<u16>, units: &StringRepr) {
     out.push(0x22);
     let mut index = 0;
     while index < units.len() {
         #[cfg(not(feature="stock"))]
-        if units.len()-index>=8 {
-            let count=crate::neon::plain_json(&units[index..]);
-            if count!=0 {out.extend_from_slice(&units[index..index+count]);index+=count;continue}
+        if let StringRepr::TwoByte(wide) = units
+            && wide.len() - index >= 8
+        {
+            let count = crate::neon::plain_json(&wide[index..]);
+            if count != 0 {
+                out.extend_from_slice(&wide[index..index + count]);
+                index += count;
+                continue;
+            }
         }
-        let unit = units[index];
+        let unit = units.unit(index);
         index += 1;
         let escape = match unit {
             0x08 => "\\b",
@@ -1263,17 +1302,18 @@ fn quote(out: &mut Vec<u16>, units: &[u16]) {
             0x22 => "\\\"",
             0x5c => "\\\\",
             0xd800..=0xdbff
-                if units
-                    .get(index)
-                    .is_some_and(|next| (0xdc00..=0xdfff).contains(next)) =>
+                if index < units.len() && (0xdc00..=0xdfff).contains(&units.unit(index)) =>
             {
                 out.push(unit);
-                out.push(units[index]);
+                out.push(units.unit(index));
                 index += 1;
                 continue;
             }
             0x00..=0x1f | 0xd800..=0xdfff => {
-                out.extend(format!("\\u{unit:04x}").encode_utf16());
+                out.extend("\\u".encode_utf16());
+                for shift in [12, 8, 4, 0] {
+                    out.push(u16::from(b"0123456789abcdef"[usize::from((unit >> shift) & 15)]));
+                }
                 continue;
             }
             _ => {

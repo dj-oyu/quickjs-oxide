@@ -35,13 +35,18 @@ pub(crate) fn to_uint32(value: f64) -> u32 {
     modulo as u32
 }
 
+pub(crate) fn safe_integer(value: f64) -> Option<i64> {
+    (crate::float::fract(value) == 0.0 && value.abs() < 9_007_199_254_740_992.0)
+        .then_some(value as i64)
+}
+
 /// `Number::toString(x)` in radix 10: a safe integer prints its digits;
 /// anything else takes the fewest digits that round-trip, rounding an
 /// exact tie to even as QuickJS does (Rust's formatter does not).
 pub(crate) fn to_string(value: f64) -> String {
-    if crate::float::fract(value) == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+    if let Some(integer) = safe_integer(value) {
         // `-0` prints as `0`.
-        return (value as i64).to_string();
+        return integer.to_string();
     }
     super::radix::to_string_radix(value, 10)
 }
@@ -62,7 +67,15 @@ pub(crate) fn parse(units: &[u16]) -> f64 {
         return 0.0;
     };
     let end = units.iter().rposition(|&unit| !is_space(unit)).unwrap() + 1;
-    let Ok(text) = String::from_utf16(&units[start..end]) else {
+    let units = &units[start..end];
+    let mut ascii = [0u8; 32];
+    if units.len() <= ascii.len() && units.iter().all(|&u| u < 128) {
+        for (byte, &unit) in ascii.iter_mut().zip(units) {
+            *byte = unit as u8;
+        }
+        return parse_trimmed(core::str::from_utf8(&ascii[..units.len()]).unwrap());
+    }
+    let Ok(text) = String::from_utf16(units) else {
         return f64::NAN;
     };
     parse_trimmed(&text)

@@ -15,7 +15,7 @@ use alloc::rc::Weak;
 use core::cell::RefCell;
 mod batch;
 pub(super) mod ctor;
-pub(crate) use ctor::inline_fields;
+pub(crate) use ctor::{inline_fields, resolve_field};
 mod flow;
 mod integer;
 mod ipa;
@@ -998,6 +998,8 @@ impl Asm {
 }
 
 struct Image {
+    // At most one terminal field group. Cache only immutable bytecode facts.
+    lazy_tail: Cell<Option<bool>>,
     wide: Option<Box<Wide>>,
     family: u8,
     bindings: Vec<Binding>,
@@ -1295,6 +1297,7 @@ impl Image {
         }
         unsafe { publish_code(a.words.as_ptr(), a.words.len() * 4) }
         Image {
+            lazy_tail: Cell::new(None),
             wide,
             family: if mode >= 7 { eligible(unit, hints) } else { 0 },
             bindings,
