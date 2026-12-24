@@ -25,7 +25,9 @@ use super::typed;
 use super::{Cx, Frame, SPAN, Throw, frame_flags};
 use crate::builtins::Native;
 use crate::bytecode::opcode::global as global_flags;
-use crate::bytecode::{Capture, CodeStore, CodeUnit, CodeUnitId, Insn, Opcode, UnitRef, flags};
+#[cfg(feature = "oracle")]
+use crate::bytecode::CodeStore;
+use crate::bytecode::{Capture, CodeUnit, CodeUnitId, Insn, Opcode, UnitRef, flags};
 use crate::heap::Heap;
 use crate::heap::arena::Arena;
 use crate::heap::atom::PropertyKey;
@@ -35,6 +37,7 @@ use crate::runtime::{Intrinsic, Names};
 use crate::shape::PropertyFlags;
 use crate::value::{BytecodeId, ObjectId, ScopeId, ShapeId, Value};
 
+#[cfg(feature = "oracle")]
 mod call_plan;
 
 /// What a call's callee value is.
@@ -1875,6 +1878,7 @@ fn run(cx: &mut Cx<'_>) -> Result<Value, Throw> {
     run_at(cx, 0)
 }
 
+#[cfg(feature = "oracle")]
 /// Unit `id` for the loop, when it or the unit the loop leaves is dynamic:
 /// `held` keeps a dynamic one alive while it runs and lets go of the last.
 #[cold]
@@ -1892,6 +1896,7 @@ fn switch_unit<'h>(
     held.insert(heap.code.get(id))
 }
 
+#[cfg(feature = "oracle")]
 /// Transfer an already resolved dynamic callee without looking it up again.
 /// Keep reference-count cleanup off the static call's entry path.
 #[cold]
@@ -1900,6 +1905,7 @@ fn hold_dynamic_unit(held: &mut Option<Rc<CodeUnit>>, next: Rc<CodeUnit>) -> &Co
     held.insert(next)
 }
 
+#[cfg(feature = "oracle")]
 #[cold]
 #[inline(never)]
 fn clear_dynamic_unit(held: &mut Option<Rc<CodeUnit>>) {

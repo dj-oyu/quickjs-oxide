@@ -338,8 +338,12 @@ fn execute_opcode<const FAST: bool>(
         macro_rules! called {
         ($dispatch:lifetime, $restore:lifetime, $insn:ident => $result:expr) => {{
             match $result {
-                Called::Entered(_) => break 'run Flow::Next(0),
-Called::Value(value) => set!($dispatch, $insn.a, value),
+                Called::Entered(next) => {
+                    // The JIT resumes from the frame, unlike the oracle which reuses this owner.
+                    drop(next);
+                    break 'run Flow::Next(0);
+                }
+                Called::Value(value) => set!($dispatch, $insn.a, value),
                 Called::Threw(throw) => Err(throw),
                 Called::Exit(value) => break 'run Flow::End(Ok(value)),
                 Called::Resume(resume) => break $restore resume,

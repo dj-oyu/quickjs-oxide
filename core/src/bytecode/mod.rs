@@ -10,6 +10,7 @@
 //! or job reaches it.
 
 pub mod builder;
+#[cfg(feature = "oracle")]
 pub(crate) mod call_plan;
 pub mod disasm;
 pub mod image;
@@ -451,6 +452,7 @@ pub struct CodeStore {
 
 struct StoredUnit {
     unit: CodeUnit,
+    #[cfg(feature = "oracle")]
     call: call_plan::CallPlan,
 }
 
@@ -468,8 +470,12 @@ impl CodeStore {
             .ok()
             .filter(|&id| id < DYNAMIC)
             .expect("code store overflow");
-        let call = call_plan::CallPlan::of(&unit);
-        self.units.push(StoredUnit { unit, call });
+        self.units.push(StoredUnit {
+            // Only the reference interpreter consults static call plans.
+            #[cfg(feature = "oracle")]
+            call: call_plan::CallPlan::of(&unit),
+            unit,
+        });
         CodeUnitId(id)
     }
 
@@ -488,6 +494,7 @@ impl CodeStore {
         &self.units[id.0 as usize].unit
     }
 
+    #[cfg(feature = "oracle")]
     #[inline]
     pub(crate) fn call_entry(&self, id: CodeUnitId) -> (&CodeUnit, &call_plan::CallPlan) {
         debug_assert!(!id.is_dynamic(), "a static call plan");
