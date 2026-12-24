@@ -205,6 +205,8 @@ pub struct Heap {
     /// `callee`), sloppy then strict: learned from the first of each and
     /// marked as roots.
     pub(crate) arguments_shapes: [Option<ShapeId>; 2],
+    /// Host context captured at reaction registration.
+    pub(crate) async_context: Value,
     /// The job queue: roots until each runs.
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
 }
@@ -275,6 +277,7 @@ impl Heap {
             closure_shapes: [None; CLOSURE_SHAPES],
             pending_closure_shapes: [None; CLOSURE_SHAPES],
             arguments_shapes: [None; 2],
+            async_context: Value::UNDEFINED,
             jobs: alloc::collections::VecDeque::new(),
         };
         let cell = heap
@@ -320,6 +323,17 @@ impl Heap {
 
     pub fn gc_mut(&mut self) -> &mut GcState {
         &mut self.gc
+    }
+
+    /// Owned ArrayBuffer storage, counted once regardless of the number of views.
+    pub fn buffer_bytes(&self) -> usize {
+        // GC charges each boxed Buffer header too. Report only backing
+        // storage here, keeping the fast rss-only query independent of this walk.
+        let arena = &self.payloads.internals;
+        arena.live_indices().map(|i| match &arena.get(i).data {
+            InternalData::Buffer(buffer) => buffer.owned_bytes(),
+            _ => 0,
+        }).sum()
     }
 
     /// Bytes reserved by every arena, the value heap and the tables beside

@@ -31,7 +31,7 @@ pub fn compile_script_for_runtime(
     publish_script(runtime, source, filename, DebugInfoMode::Full)
 }
 
-fn publish_script(
+pub fn publish_script(
     runtime: &mut oxide_core::Runtime,
     source: &[u8],
     filename: &str,

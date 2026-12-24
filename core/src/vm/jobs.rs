@@ -33,6 +33,7 @@ pub(crate) enum Job {
         promise: ObjectId,
         thenable: Value,
         then: Value,
+        context: Value,
     },
     /// A plain call (finalization callbacks).
     Call {
@@ -55,7 +56,9 @@ impl Job {
                 promise,
                 thenable,
                 then,
+                context,
             } => {
+                stack.push(*context);
                 stack.push(Value::object(*promise));
                 stack.push(*thenable);
                 stack.push(*then);
@@ -90,6 +93,7 @@ const CAPABILITY_REJECT: usize = 2;
 const ON_FULFILLED: usize = 3;
 const ON_REJECTED: usize = 4;
 const ASYNC: usize = 5;
+const CONTEXT: usize = 6;
 
 fn root(cx: &mut Cx<'_>, value: Value) {
     cx.heap.roots().push(value);
@@ -202,6 +206,7 @@ pub(crate) fn resolve_promise(
         Ok(then) if ops::is_callable(cx.heap, then) => {
             cx.heap.jobs.push_back(Job::Thenable {
                 promise,
+                context: cx.heap.async_context,
                 thenable: resolution,
                 then,
             });
@@ -283,6 +288,11 @@ pub(crate) fn perform_then(
         Value::UNDEFINED
     };
     let [cap_promise, cap_resolve, cap_reject] = capability.unwrap_or([Value::UNDEFINED; 3]);
+    // The optional seventh slot uses the normal reaction tracing path.
+    // Keep six slots when no host context has been installed.
+    let context = cx.heap.async_context;
+    let slots = [cap_promise, cap_resolve, cap_reject, on_fulfilled, on_rejected, awaiting, context];
+    let count = CONTEXT + usize::from(!context.is_undefined());
     let record = cx
         .heap
         .alloc_internal(
@@ -290,14 +300,7 @@ pub(crate) fn perform_then(
             InternalTag::PromiseReaction,
             None,
             0,
-            &[
-                cap_promise,
-                cap_resolve,
-                cap_reject,
-                on_fulfilled,
-                on_rejected,
-                awaiting,
-            ],
+            &slots[..count],
             Default::default(),
             0,
         )
@@ -401,6 +404,17 @@ fn run_job(cx: &mut Cx<'_>, job: Job) -> Result<(), Throw> {
     for value in values {
         root(cx, value);
     }
+    // A shared promise can settle from an unrelated request.
+    let prior = cx.heap.async_context;
+    if !prior.is_undefined() {
+        root(cx, prior);
+    }
+    cx.heap.async_context = match &job {
+        Job::Reaction { record, .. } => cx.heap.internal(*record).slots
+            .get(CONTEXT).copied().unwrap_or(Value::UNDEFINED),
+        Job::Thenable { context, .. } => *context,
+        Job::Call { .. } => Value::UNDEFINED,
+    };
     let result = match job {
         Job::Reaction {
             record,
@@ -411,6 +425,7 @@ fn run_job(cx: &mut Cx<'_>, job: Job) -> Result<(), Throw> {
             promise,
             thenable,
             then,
+            ..
         } => (|| {
             let (resolve, reject) = resolving_functions(cx, promise)?;
             if let Err(Throw(thrown)) = super::call(
@@ -432,6 +447,7 @@ fn run_job(cx: &mut Cx<'_>, job: Job) -> Result<(), Throw> {
             args,
         } => super::call(cx, function, this, &args).map(|_| ()),
     };
+    cx.heap.async_context = prior;
     cx.heap.roots().truncate(mark);
     result
 }

@@ -423,7 +423,7 @@ impl<'source> Parser<'source> {
                 self.push_for_in_control(entry_depth, label_name, outer_scope)?;
             }
             ForIterationKind::Of => {
-                self.push_for_of_control(entry_depth, label_name, outer_scope)?;
+                self.push_for_of_control(entry_depth, label_name, outer_scope, is_for_await)?;
             }
         }
         // The full for-in/of head is consumed; charge at the body token.
@@ -471,6 +471,7 @@ impl<'source> Parser<'source> {
         let control = self.pop_break_control()?;
         let expected_control = match iteration_kind {
             ForIterationKind::In => (BreakControlKind::ForIn, 1),
+            ForIterationKind::Of if is_for_await => (BreakControlKind::ForAwaitOf, 3),
             ForIterationKind::Of => (BreakControlKind::ForOf, 3),
         };
         if (control.kind, control.drop_count) != expected_control {
@@ -479,6 +480,12 @@ impl<'source> Parser<'source> {
         for jump in control.continue_jumps {
             self.patch_jump(jump, next_target)?;
         }
+        // A for-await break already awaited return at the jump site.
+        let break_target = if is_for_await {
+            self.current_ir().ops.len()
+        } else {
+            break_target
+        };
         for jump in control.break_jumps {
             self.patch_jump(jump, break_target)?;
         }
@@ -735,4 +742,9 @@ impl<'source> Parser<'source> {
     }
 }
 
-use alloc::{vec::Vec,string::{String,ToString},boxed::Box,borrow::ToOwned};
+use alloc::{
+    borrow::ToOwned,
+    boxed::Box,
+    string::{String, ToString},
+    vec::Vec,
+};

@@ -1378,6 +1378,7 @@ impl CallHint {
 pub(crate) struct Cache {
     summaries: Vec<Option<Rc<ipa::Summary>>>,
     coords: Vec<((u32, u32), u32)>,
+    origins: Vec<(u32, bool)>,
 
     // (function row in the bundle, line and column in executable JS).
     field_sites: Vec<(u32, u32, u32)>,
@@ -1420,6 +1421,9 @@ fn text<'a>(s: &mut &'a [u8]) -> Option<&'a str> {
 impl Cache {
     fn record_hint(&mut self, line: u32, name: &str, slot: usize, kind: &str) {
         if kind.starts_with("source.") {
+            if slot == 255 && name == "origin" {
+                self.origins.push((line, kind == "source.sdk"));
+            }
             return;
         }
         if slot == 0 && self.mode >= 8 {
@@ -1520,6 +1524,13 @@ impl Cache {
             return None;
         }
         Some(h)
+    }
+
+    pub(crate) fn sdk_function(&self, pos: Option<(u32, u32)>) -> bool {
+        if self.origins.is_empty() { return false; }
+        let row = self.mapped_row(pos);
+        let n = self.origins.partition_point(|&(start, _)| start <= row);
+        n > 0 && self.origins[n-1].1
     }
 
     fn mapped_row(&self, pos: Option<(u32, u32)>) -> u32 {

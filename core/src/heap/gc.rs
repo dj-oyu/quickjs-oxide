@@ -566,6 +566,7 @@ impl Heap {
         stack.extend_from_slice(self.roots.stack.values());
         stack.extend(self.roots.handles.values());
         stack.extend_from_slice(&self.roots.fixed);
+        stack.push(self.async_context);
         for job in &self.jobs {
             job.trace(&mut stack);
         }

@@ -532,6 +532,21 @@ impl NativeCx<'_> {
         crate::vm::jobs::is_promise(&self.cx(), value)
     }
 
+    /// Read or exchange the current host async context. Root the return
+    /// value before making any further VM calls.
+    pub fn async_context(&mut self, next: Option<Value>) -> Value {
+        let prior = self.heap.async_context;
+        if let Some(next) = next {
+            self.heap.async_context = next;
+        }
+        prior
+    }
+
+    /// Bytecode function flags without accessing user properties or proxy traps.
+    pub fn function_kind_flags(&mut self, object: ObjectId) -> Option<u16> {
+        crate::vm::compile::function_kind_flags(&self.cx(), object)
+    }
+
     pub fn object_kind(&self, object: ObjectId) -> ObjectKind {
         self.heap.object_kind(object)
     }

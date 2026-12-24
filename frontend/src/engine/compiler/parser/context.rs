@@ -205,6 +205,7 @@ pub(in crate::engine::compiler) enum BreakControlKind {
     /// reaches the shared close tail, and an edge crossing the loop closes it
     /// immediately.
     ForOf,
+    ForAwaitOf,
     /// QuickJS for-in retains one hidden enumeration object. Same-loop
     /// continue keeps it, the shared break tail drops it, and a jump crossing
     /// the loop removes it without IteratorClose.
@@ -302,4 +303,9 @@ pub(in crate::engine::compiler) enum RootCompileContext {
     Eval(EvalCompileContext),
 }
 
-use alloc::{vec::Vec,string::{String,ToString},boxed::Box,borrow::ToOwned};
+use alloc::{
+    borrow::ToOwned,
+    boxed::Box,
+    string::{String, ToString},
+    vec::Vec,
+};
