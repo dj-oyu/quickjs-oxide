@@ -164,6 +164,16 @@ pub(crate) fn text(
     }
 }
 
+/// Reuse the Node JSON scanner. Latin-1 accepts bytes above 0x7f.
+pub(crate) fn json_latin1(bytes: &[u8]) -> usize {
+    unsafe extern "C" {
+        fn cz_json_run(p: *const u8, n: usize, ascii: bool) -> usize;
+    }
+    // SAFETY: the synchronous scanner reads at most bytes.len() bytes,
+    // does not allocate or call the VM, and retains no pointer.
+    unsafe { cz_json_run(bytes.as_ptr(), bytes.len(), false) }
+}
+
 // Leave quotes, backslashes, controls and all surrogate handling to quote().
 #[inline(never)]
 pub(crate) fn plain_json(s: &[u16]) -> usize {

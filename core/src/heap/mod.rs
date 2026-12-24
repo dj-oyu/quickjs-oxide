@@ -45,6 +45,14 @@ use crate::value::{BigIntId, BytecodeId, ObjectId, ScopeId, ShapeId, StringId, S
 use crate::vm::VmStack;
 use crate::vm::ic::IcStore;
 
+/// Split lookup from insertion so the input can borrow the string arena.
+/// Finish immediately on the same heap, before any safepoint.
+pub(crate) enum KeyLookup {
+    Index(PropertyKey),
+    Atom(StringId),
+    New(StringRepr, u32),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeapError {
     /// The heap cap would be crossed even after a collection. The caller turns
@@ -1595,26 +1603,50 @@ impl Heap {
     }
 
     pub fn property_key_units(&mut self, units: &[u16]) -> Result<PropertyKey, HeapError> {
+        let key = self.lookup_units(units);
+        self.finish_key(key)
+    }
+
+    pub(crate) fn lookup_units(&self, units: &[u16]) -> KeyLookup {
         if let Some(key) = string::array_index(units.len(), units.iter().copied())
             .and_then(PropertyKey::index)
         {
-            return Ok(key);
+            return KeyLookup::Index(key);
         }
         let hash = string::content_hash(units.iter().copied());
-        if let Some(id) = self.atoms.find_units(&self.strings, units, hash) {
-            self.retain_atom(id);
-            return Ok(PropertyKey::atom(id));
+        match self.atoms.find_units(&self.strings, units, hash) {
+            Some(id) => KeyLookup::Atom(id),
+            None => KeyLookup::New(StringRepr::from_units(units), hash),
         }
-        self.insert_atom(StringRepr::from_units(units), hash).map(PropertyKey::atom)
+    }
+
+    pub(crate) fn lookup_latin1(&self, bytes: &[u8]) -> KeyLookup {
+        let units = || bytes.iter().map(|&byte| u16::from(byte));
+        if let Some(key) = string::array_index(bytes.len(), units()).and_then(PropertyKey::index) {
+            return KeyLookup::Index(key);
+        }
+        let hash = string::content_hash(units());
+        match self.atoms.find_one_byte(&self.strings, bytes, hash) {
+            Some(id) => KeyLookup::Atom(id),
+            None => KeyLookup::New(StringRepr::OneByte(bytes.into()), hash),
+        }
+    }
+
+    pub(crate) fn finish_key(&mut self, lookup: KeyLookup) -> Result<PropertyKey, HeapError> {
+        match lookup {
+            KeyLookup::Index(key) => Ok(key),
+            KeyLookup::Atom(id) => {
+                self.retain_atom(id);
+                Ok(PropertyKey::atom(id))
+            }
+            KeyLookup::New(repr, hash) => self.insert_atom(repr, hash).map(PropertyKey::atom),
+        }
     }
 
     /// [`Self::property_key`] for the Latin-1 string `bytes`.
     pub fn property_key_latin1(&mut self, bytes: &[u8]) -> Result<PropertyKey, HeapError> {
-        let units = || bytes.iter().map(|&byte| u16::from(byte));
-        if let Some(key) = string::array_index(bytes.len(), units()).and_then(PropertyKey::index) {
-            return Ok(key);
-        }
-        Ok(PropertyKey::atom(self.intern_latin1(bytes)?))
+        let key = self.lookup_latin1(bytes);
+        self.finish_key(key)
     }
 
     pub fn alloc_symbol(

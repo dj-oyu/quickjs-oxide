@@ -4,8 +4,8 @@
 //! `SerializeJSONProperty` over the internal methods, so proxies, getters and
 //! `toJSON` are observed in spec order.
 
-use alloc::borrow::{Cow, ToOwned};
 use crate::heap::string::StringRepr;
+use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -14,10 +14,11 @@ use alloc::vec::Vec;
 use super::{Native, define, methods, to_string_tag};
 use crate::ErrorKind;
 use crate::PropertyKey;
-use crate::heap::HeapError;
 use crate::heap::object::{InternalTag, ObjectKind};
+use crate::heap::{Heap, HeapError};
 use crate::runtime::{Intrinsic, Names};
 use crate::shape::PropertyFlags;
+use crate::value::StringId;
 use crate::value::{Kind, ObjectId, Value};
 use crate::vm::native::CallSite;
 use crate::vm::object as internal;
@@ -102,11 +103,96 @@ impl From<Throw> for Failure {
 
 type Parsed<T> = Result<T, Failure>;
 
+// Only the rooted ID survives an allocation. A view borrows the heap for a
+// single scan; the borrow ends before inserting an atom or allocating a value.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Js(StringId),
+    Module(&'a [u16]),
+}
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Latin(&'a [u8]),
+    Wide(&'a [u16]),
+}
+
+impl<'a> Source<'a> {
+    fn view(self, heap: &'a Heap) -> Input<'a> {
+        match self {
+            Self::Module(s) => Input::Wide(s),
+            Self::Js(id) => match heap.string(id).repr() {
+                StringRepr::OneByte(bytes) => Input::Latin(bytes),
+                StringRepr::TwoByte(units) => Input::Wide(units),
+            },
+        }
+    }
+}
+
+impl<'a> Input<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Latin(s) => s.len(),
+            Self::Wide(s) => s.len(),
+        }
+    }
+
+    fn get(self, i: usize) -> Option<u16> {
+        match self {
+            Self::Latin(s) => s.get(i).copied().map(u16::from),
+            Self::Wide(s) => s.get(i).copied(),
+        }
+    }
+
+    fn slice(self, start: usize, end: usize) -> Self {
+        match self {
+            Self::Latin(s) => Self::Latin(&s[start..end]),
+            Self::Wide(s) => Self::Wide(&s[start..end]),
+        }
+    }
+
+    fn to_vec(self) -> Vec<u16> {
+        match self {
+            Self::Latin(s) => s.iter().copied().map(u16::from).collect(),
+            Self::Wide(s) => s.to_vec(),
+        }
+    }
+
+    fn starts(self, at: usize, word: &str) -> bool {
+        word.bytes()
+            .enumerate()
+            .all(|(i, b)| self.get(at + i) == Some(u16::from(b)))
+    }
+
+    fn number(self) -> Value {
+        number::number(match self {
+            // The number scanner only consumes ASCII digits, signs, point and exponent.
+            Self::Latin(s) => number::parse_trimmed(core::str::from_utf8(s).expect("JSON number")),
+            Self::Wide(s) => number::parse(s),
+        })
+    }
+}
+
+enum Token<'a> {
+    Plain(Input<'a>),
+    Escaped(Vec<u16>),
+}
+
+impl Token<'_> {
+    fn repr(self) -> StringRepr {
+        match self {
+            Self::Plain(Input::Latin(s)) => StringRepr::OneByte(s.into()),
+            Self::Plain(Input::Wide(s)) => StringRepr::from_units(s),
+            Self::Escaped(s) => StringRepr::from_units(&s),
+        }
+    }
+}
+
 /// A recursive-descent parser over the text's UTF-16 units. Every value it
 /// makes is left on the root stack; a container's children are popped once
 /// defined unless the reviver needs their records.
 struct Parser<'a> {
-    units: &'a [u16],
+    source: Source<'a>,
     cursor: usize,
     records: bool,
     /// QuickJS's extended JSON (`type: "json5"` modules): comments, single
@@ -124,13 +210,13 @@ fn heap_failure(cx: &mut Cx<'_>, error: HeapError) -> Failure {
     Failure::Throw(error::heap_error(cx, error))
 }
 
-impl<'a> Parser<'a> {
-    fn peek(&self) -> Option<u16> {
-        self.units.get(self.cursor).copied()
+impl Parser<'_> {
+    fn peek(&self, src: Input<'_>) -> Option<u16> {
+        src.get(self.cursor)
     }
 
-    fn eat(&mut self, byte: u8) -> bool {
-        if self.peek() == Some(u16::from(byte)) {
+    fn eat(&mut self, src: Input<'_>, byte: u8) -> bool {
+        if self.peek(src) == Some(u16::from(byte)) {
             self.cursor += 1;
             true
         } else {
@@ -138,33 +224,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn peek_at(&self, offset: usize) -> Option<u16> {
-        self.units.get(self.cursor + offset).copied()
+    fn peek_at(&self, src: Input<'_>, offset: usize) -> Option<u16> {
+        src.get(self.cursor + offset)
     }
 
     /// Skips whitespace and, in extended mode, comments; an unterminated
     /// block comment is an error.
-    fn skip_space(&mut self) -> Parsed<()> {
+    fn skip_space(&mut self, src: Input<'_>) -> Parsed<()> {
         loop {
-            while self.peek().is_some_and(|unit| {
+            while self.peek(src).is_some_and(|unit| {
                 matches!(unit, 0x09 | 0x0a | 0x0d | 0x20)
                     || (self.extended && matches!(unit, 0x0b | 0x0c))
             }) {
                 self.cursor += 1;
             }
-            if !self.extended || self.peek() != Some(0x2f) {
+            if !self.extended || self.peek(src) != Some(0x2f) {
                 return Ok(());
             }
-            match self.peek_at(1) {
+            match self.peek_at(src, 1) {
                 Some(0x2f) => {
                     self.cursor += 2;
                     while self
-                        .peek()
+                        .peek(src)
                         .is_some_and(|unit| !matches!(unit, 0x0a | 0x0d | 0x2028 | 0x2029))
                     {
                         self.cursor += 1;
                     }
-                    if matches!(self.peek(), Some(0x2028 | 0x2029)) {
+                    if matches!(self.peek(src), Some(0x2028 | 0x2029)) {
                         self.cursor += 1;
                     }
                 }
@@ -172,13 +258,13 @@ impl<'a> Parser<'a> {
                     let start = self.cursor;
                     self.cursor += 2;
                     loop {
-                        let Some(unit) = self.peek() else {
+                        let Some(unit) = self.peek(src) else {
                             return Err(Failure::Syntax(
                                 "unexpected end of comment".to_owned(),
                                 start,
                             ));
                         };
-                        if unit == 0x2a && self.peek_at(1) == Some(0x2f) {
+                        if unit == 0x2a && self.peek_at(src, 1) == Some(0x2f) {
                             self.cursor += 2;
                             break;
                         }
@@ -191,10 +277,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether `unit` starts a number here.
-    fn starts_number(&self, unit: u16) -> bool {
+    fn starts_number(&self, src: Input<'_>, unit: u16) -> bool {
         matches!(unit, 0x2d | 0x30..=0x39)
             || (self.extended
-                && (unit == 0x2b || (unit == 0x2e && self.peek_at(1).is_some_and(is_digit))))
+                && (unit == 0x2b || (unit == 0x2e && self.peek_at(src, 1).is_some_and(is_digit))))
     }
 
     fn is_invalid(&self, at: usize) -> bool {
@@ -210,11 +296,11 @@ impl<'a> Parser<'a> {
     /// end), read back by `JS_NewString`: a NUL ends the text, any other
     /// non-ASCII byte is U+FFFD, and a stray continuation byte swallows the
     /// closing quote.
-    fn unexpected_token<T>(&self, at: usize) -> Parsed<T> {
-        let message = match self.units.get(at) {
+    fn unexpected_token<T>(&self, src: Input<'_>, at: usize) -> Parsed<T> {
+        let message = match src.get(at) {
             None | Some(0) => "Unexpected token '".to_owned(),
             Some(_) if self.is_continuation(at) => "Unexpected token '\u{fffd}".to_owned(),
-            Some(&unit) if unit < 0x80 && !self.is_invalid(at) => {
+            Some(unit) if unit < 0x80 && !self.is_invalid(at) => {
                 format!("Unexpected token '{}'", unit as u8 as char)
             }
             Some(_) => "Unexpected token '\u{fffd}'".to_owned(),
@@ -238,16 +324,18 @@ impl<'a> Parser<'a> {
 
     fn document(&mut self, cx: &mut Cx<'_>) -> Parsed<(Value, Option<Record>)> {
         let parsed = self.value(cx, 0)?;
-        self.skip_space()?;
-        if self.cursor != self.units.len() {
+        let src = self.source.view(cx.heap);
+        self.skip_space(src)?;
+        if self.cursor != src.len() {
             return self.syntax("unexpected data at the end");
         }
         Ok(parsed)
     }
 
     fn value(&mut self, cx: &mut Cx<'_>, depth: usize) -> Parsed<(Value, Option<Record>)> {
-        self.skip_space()?;
-        let Some(unit) = self.peek() else {
+        let src = self.source.view(cx.heap);
+        self.skip_space(src)?;
+        let Some(unit) = self.peek(src) else {
             return self.syntax("Unexpected end of JSON input");
         };
         let start = self.cursor;
@@ -274,15 +362,18 @@ impl<'a> Parser<'a> {
                 return result;
             }
             0x22 | 0x27 if unit == 0x22 || self.extended => {
-                let units = self.string()?;
-                ops::alloc_units(cx, &units)?
+                let repr = self.string(src)?.repr();
+                cx.heap
+                    .alloc_string_repr(repr)
+                    .map(Value::string)
+                    .map_err(|e| heap_failure(cx, e))?
             }
-            _ if self.starts_number(unit) => self.number()?,
+            _ if self.starts_number(src, unit) => self.number(src)?,
             _ if is_identifier_start(unit) => {
-                while self.peek().is_some_and(is_identifier_continue) {
+                while self.peek(src).is_some_and(is_identifier_continue) {
                     self.cursor += 1;
                 }
-                match &self.units[start..self.cursor] {
+                match src.slice(start, self.cursor) {
                     word if ascii_eq(word, "true") => Value::TRUE,
                     word if ascii_eq(word, "false") => Value::FALSE,
                     word if ascii_eq(word, "null") => Value::NULL,
@@ -291,7 +382,7 @@ impl<'a> Parser<'a> {
                         Value::number(f64::INFINITY)
                     }
                     word => {
-                        let word = String::from_utf16_lossy(word);
+                        let word = String::from_utf16_lossy(&word.to_vec());
                         return self.syntax(&format!("unexpected token: '{word}'"));
                     }
                 }
@@ -322,37 +413,45 @@ impl<'a> Parser<'a> {
         cx.heap.roots().push(Value::object(object));
         let mark = cx.heap.roots().mark();
         let mut entries = Vec::new();
-        self.skip_space()?;
-        if !self.eat(b'}') {
+        let src = self.source.view(cx.heap);
+        self.skip_space(src)?;
+        if !self.eat(src, b'}') {
             loop {
-                self.skip_space()?;
+                let src = self.source.view(cx.heap);
+                self.skip_space(src)?;
                 if self.is_invalid(self.cursor) {
                     return self.syntax("unexpected character");
                 }
-                let name = match self.peek() {
-                    Some(0x22) => self.string()?,
-                    Some(0x27) if self.extended => self.string()?,
+                let name = match self.peek(src) {
+                    Some(0x22) => self.string(src)?,
+                    Some(0x27) if self.extended => self.string(src)?,
                     Some(unit) if self.extended && is_identifier_start(unit) => {
                         let start = self.cursor;
-                        while self.peek().is_some_and(is_identifier_continue) {
+                        while self.peek(src).is_some_and(is_identifier_continue) {
                             self.cursor += 1;
                         }
-                        Cow::Borrowed(&self.units[start..self.cursor])
+                        Token::Plain(src.slice(start, self.cursor))
                     }
                     Some(unit) if unit >= 0x80 => return self.syntax("unexpected character"),
                     None => return self.syntax("expecting property name"),
                     _ => return self.syntax("expecting property name"),
                 };
+                let lookup = match name {
+                    Token::Plain(Input::Latin(bytes)) => cx.heap.lookup_latin1(bytes),
+                    Token::Plain(Input::Wide(units)) => cx.heap.lookup_units(units),
+                    Token::Escaped(units) => cx.heap.lookup_units(&units),
+                };
                 let key = cx
                     .heap
-                    .property_key_units(&name)
+                    .finish_key(lookup)
                     .map_err(|error| heap_failure(cx, error))?;
                 // Parsing the value allocates; the entry keeps the key too.
                 if let Some(key) = key.heap_value() {
                     cx.heap.roots().push(key);
                 }
-                self.skip_space()?;
-                if !self.eat(b':') {
+                let src = self.source.view(cx.heap);
+                self.skip_space(src)?;
+                if !self.eat(src, b':') {
                     return self.syntax("expecting ':'");
                 }
                 let (value, record) = self.value(cx, depth + 1)?;
@@ -361,15 +460,16 @@ impl<'a> Parser<'a> {
                     Some(record) => entries.push((key, record)),
                     None => cx.heap.roots().truncate(mark),
                 }
-                self.skip_space()?;
-                if self.eat(b',') {
-                    self.skip_space()?;
-                    if self.extended && self.eat(b'}') {
+                let src = self.source.view(cx.heap);
+                self.skip_space(src)?;
+                if self.eat(src, b',') {
+                    self.skip_space(src)?;
+                    if self.extended && self.eat(src, b'}') {
                         break;
                     }
                     continue;
                 }
-                if !self.eat(b'}') {
+                if !self.eat(src, b'}') {
                     return self.syntax("expecting '}'");
                 }
                 break;
@@ -386,8 +486,9 @@ impl<'a> Parser<'a> {
         cx.heap.roots().push(Value::object(array));
         let mark = cx.heap.roots().mark();
         let mut elements = Vec::new();
-        self.skip_space()?;
-        if !self.eat(b']') {
+        let src = self.source.view(cx.heap);
+        self.skip_space(src)?;
+        if !self.eat(src, b']') {
             loop {
                 let (value, record) = self.value(cx, depth + 1)?;
                 cx.heap
@@ -397,15 +498,16 @@ impl<'a> Parser<'a> {
                     Some(record) => elements.push(record),
                     None => cx.heap.roots().truncate(mark),
                 }
-                self.skip_space()?;
-                if self.eat(b',') {
-                    self.skip_space()?;
-                    if self.extended && self.eat(b']') {
+                let src = self.source.view(cx.heap);
+                self.skip_space(src)?;
+                if self.eat(src, b',') {
+                    self.skip_space(src)?;
+                    if self.extended && self.eat(src, b']') {
                         break;
                     }
                     continue;
                 }
-                if !self.eat(b']') {
+                if !self.eat(src, b']') {
                     return self.syntax("expecting ']'");
                 }
                 break;
@@ -416,24 +518,47 @@ impl<'a> Parser<'a> {
         Ok((value, record))
     }
 
-    fn string(&mut self) -> Parsed<Cow<'a, [u16]>> {
-        let separator = self.peek().unwrap_or(0x22);
+    fn string<'s>(&mut self, src: Input<'s>) -> Parsed<Token<'s>> {
+        let separator = self.peek(src).unwrap_or(0x22);
         self.cursor += 1;
         // Borrow the unescaped span. On the first escape, continue with
         // the existing decoder, retaining source offsets for the reviver.
         let start = self.cursor;
-        while let Some(unit) = self.peek() {
+        // Module input may have invalid byte markers or single-quoted strings.
+        #[cfg(not(feature = "stock"))]
+        if separator == 0x22 && self.invalid.is_empty() && src.len() - start >= 16 {
+            self.cursor += match src {
+                Input::Latin(bytes) => crate::neon::json_latin1(&bytes[start..]),
+                Input::Wide(units) => crate::neon::plain_json(&units[start..]),
+            };
+        }
+        while let Some(unit) = self.peek(src) {
             if self.is_invalid(self.cursor) || unit < 0x20 || unit == 0x5c {
                 break;
             }
             self.cursor += 1;
             if unit == separator {
-                return Ok(Cow::Borrowed(&self.units[start..self.cursor - 1]));
+                return Ok(Token::Plain(src.slice(start, self.cursor - 1)));
             }
         }
-        let mut output = self.units[start..self.cursor].to_vec();
+        match src {
+            Input::Latin(bytes) => self.decode(bytes, start, separator),
+            Input::Wide(units) => self.decode(units, start, separator),
+        }
+        .map(Token::Escaped)
+    }
+
+    // Dispatch once per escaped string, including the cold error paths.
+    fn decode<T: Copy + Into<u16>>(
+        &mut self,
+        units: &[T],
+        start: usize,
+        separator: u16,
+    ) -> Parsed<Vec<u16>> {
+        let mut output = Vec::new();
+        let mut span = start;
         loop {
-            let Some(unit) = self.peek() else {
+            let Some(unit) = units.get(self.cursor).copied().map(Into::into) else {
                 return self.syntax("Unexpected end of JSON input");
             };
             if self.is_invalid(self.cursor) {
@@ -441,13 +566,17 @@ impl<'a> Parser<'a> {
             }
             self.cursor += 1;
             match unit {
-                _ if unit == separator => return Ok(Cow::Owned(output)),
+                _ if unit == separator => {
+                    output.extend(units[span..self.cursor - 1].iter().copied().map(Into::into));
+                    return Ok(output);
+                }
                 0x00..=0x1f => {
                     return self
                         .syntax_at("Bad control character in string literal", self.cursor - 1);
                 }
                 0x5c => {
-                    let Some(escaped) = self.peek() else {
+                    output.extend(units[span..self.cursor - 1].iter().copied().map(Into::into));
+                    let Some(escaped) = units.get(self.cursor).copied().map(Into::into) else {
                         return self.syntax("Unexpected end of JSON input");
                     };
                     self.cursor += 1;
@@ -455,7 +584,10 @@ impl<'a> Parser<'a> {
                         0x5c | 0x2f => escaped,
                         _ if escaped == separator => escaped,
                         0x76 if self.extended => 0x0b,
-                        0x0a if self.extended => continue,
+                        0x0a if self.extended => {
+                            span = self.cursor;
+                            continue;
+                        }
                         0x62 => 0x08,
                         0x66 => 0x0c,
                         0x6e => 0x0a,
@@ -464,7 +596,12 @@ impl<'a> Parser<'a> {
                         0x75 => {
                             let mut value = 0u16;
                             for _ in 0..4 {
-                                let Some(digit) = self.peek().and_then(hex_value) else {
+                                let Some(digit) = units
+                                    .get(self.cursor)
+                                    .copied()
+                                    .map(Into::into)
+                                    .and_then(hex_value)
+                                else {
                                     return self.syntax("Bad Unicode escape");
                                 };
                                 self.cursor += 1;
@@ -474,36 +611,36 @@ impl<'a> Parser<'a> {
                         }
                         _ => return self.syntax_at("Bad escaped character", self.cursor - 1),
                     });
+                    span = self.cursor;
                 }
-                _ => output.push(unit),
+                _ => {}
             }
         }
     }
 
-    fn digits(&mut self) {
-        while self.peek().is_some_and(is_digit) {
+    fn digits(&mut self, src: Input<'_>) {
+        while self.peek(src).is_some_and(is_digit) {
             self.cursor += 1;
         }
     }
 
-    fn number(&mut self) -> Parsed<Value> {
+    fn number(&mut self, src: Input<'_>) -> Parsed<Value> {
         let start = self.cursor;
-        let negative = self.eat(b'-');
+        let negative = self.eat(src, b'-');
         if !negative && self.extended {
-            self.eat(b'+');
+            self.eat(src, b'+');
         }
         if self.extended {
             let sign = if negative { -1.0 } else { 1.0 };
-            let rest = &self.units[self.cursor..];
-            if rest.starts_with(&ascii_units("Infinity")) {
+            if src.starts(self.cursor, "Infinity") {
                 self.cursor += "Infinity".len();
                 return Ok(Value::number(sign * f64::INFINITY));
             }
-            if rest.starts_with(&ascii_units("NaN")) {
+            if src.starts(self.cursor, "NaN") {
                 self.cursor += "NaN".len();
                 return Ok(Value::number(f64::NAN));
             }
-            let radix = match (self.peek(), self.peek_at(1)) {
+            let radix = match (self.peek(src), self.peek_at(src, 1)) {
                 (Some(0x30), Some(0x78 | 0x58)) => Some(16),
                 (Some(0x30), Some(0x6f | 0x4f)) => Some(8),
                 (Some(0x30), Some(0x62 | 0x42)) => Some(2),
@@ -512,73 +649,75 @@ impl<'a> Parser<'a> {
             if let Some(radix) = radix {
                 self.cursor += 2;
                 let digit = |unit: u16| hex_value(unit).filter(|&d| u32::from(d) < radix);
-                if self.peek().and_then(digit).is_none() {
-                    return self.unexpected_token(self.cursor);
+                if self.peek(src).and_then(digit).is_none() {
+                    return self.unexpected_token(src, self.cursor);
                 }
                 let mut value = 0.0f64;
-                while let Some(d) = self.peek().and_then(digit) {
+                while let Some(d) = self.peek(src).and_then(digit) {
                     value = value * f64::from(radix) + f64::from(d);
                     self.cursor += 1;
                 }
                 return Ok(number::number(if negative { -value } else { value }));
             }
-            if self.peek() == Some(0x2e) {
-                self.digits_after_point()?;
-                return Ok(number::number(number::parse(
-                    &self.units[start..self.cursor],
-                )));
+            if self.peek(src) == Some(0x2e) {
+                self.digits_after_point(src)?;
+                return Ok(src.slice(start, self.cursor).number());
             }
         }
-        match self.peek() {
+        match self.peek(src) {
             None => return self.syntax("Unexpected token '"),
             Some(0x30) => {
                 self.cursor += 1;
-                if self.peek().is_some_and(is_digit) {
+                if self.peek(src).is_some_and(is_digit) {
                     return self.syntax("Unexpected number");
                 }
             }
-            Some(0x31..=0x39) => self.digits(),
-            Some(_) => return self.unexpected_token(self.cursor),
+            Some(0x31..=0x39) => self.digits(src),
+            Some(_) => return self.unexpected_token(src, self.cursor),
         }
-        if self.peek() == Some(0x2e) {
-            self.digits_after_point()?;
-            return Ok(number::number(number::parse(
-                &self.units[start..self.cursor],
-            )));
+        if self.peek(src) == Some(0x2e) {
+            self.digits_after_point(src)?;
+            return Ok(src.slice(start, self.cursor).number());
         }
-        self.exponent()?;
-        Ok(number::number(number::parse(
-            &self.units[start..self.cursor],
-        )))
+        let end = self.cursor;
+        self.exponent(src)?;
+        // Small integers need no decimal/exponent conversion. Keep -0 signed.
+        if self.cursor == end
+            && !negative
+            && !self.extended
+            && let Some(n) = crate::heap::string::array_index(
+                end - start,
+                (start..end).map(|i| src.get(i).unwrap()),
+            )
+        {
+            return Ok(number::number(f64::from(n)));
+        }
+        Ok(src.slice(start, self.cursor).number())
     }
 
     /// A fraction from its point, then an exponent.
-    fn digits_after_point(&mut self) -> Parsed<()> {
+    fn digits_after_point(&mut self, src: Input<'_>) -> Parsed<()> {
         self.cursor += 1;
-        if !self.peek().is_some_and(is_digit) {
+        if !self.peek(src).is_some_and(is_digit) {
             return self.syntax("Unterminated fractional number");
         }
-        self.digits();
-        self.exponent()
+        self.digits(src);
+        self.exponent(src)
     }
 
-    fn exponent(&mut self) -> Parsed<()> {
-        if matches!(self.peek(), Some(0x65 | 0x45)) {
+    fn exponent(&mut self, src: Input<'_>) -> Parsed<()> {
+        if matches!(self.peek(src), Some(0x65 | 0x45)) {
             self.cursor += 1;
-            if matches!(self.peek(), Some(0x2b | 0x2d)) {
+            if matches!(self.peek(src), Some(0x2b | 0x2d)) {
                 self.cursor += 1;
             }
-            if !self.peek().is_some_and(is_digit) {
+            if !self.peek(src).is_some_and(is_digit) {
                 return self.syntax("Exponent part is missing a number");
             }
-            self.digits();
+            self.digits(src);
         }
         Ok(())
     }
-}
-
-fn ascii_units(text: &str) -> Vec<u16> {
-    text.bytes().map(u16::from).collect()
 }
 
 fn is_digit(unit: u16) -> bool {
@@ -599,60 +738,52 @@ fn hex_value(unit: u16) -> Option<u8> {
         .map(|digit| digit as u8)
 }
 
-fn ascii_eq(units: &[u16], text: &str) -> bool {
-    units.len() == text.len()
-        && units
-            .iter()
-            .zip(text.bytes())
-            .all(|(&a, b)| a == u16::from(b))
+fn ascii_eq(units: Input<'_>, text: &str) -> bool {
+    units.len() == text.len() && units.starts(0, text)
 }
 
-/// Parses `units` as strict JSON; the value is left on the root stack.
-/// Parses `units`; a syntax error of the text of `file` (a JSON module)
-/// carries its position there.
 fn parse_text(
     cx: &mut Cx<'_>,
-    units: &[u16],
+    id: StringId,
     records: bool,
-    file: Option<&str>,
-    extended: bool,
-    invalid: &[u32],
 ) -> Result<(Value, Option<Record>), Throw> {
     let mut parser = Parser {
-        units,
+        source: Source::Js(id),
         cursor: 0,
         records,
-        extended,
-        invalid,
+        extended: false,
+        invalid: &[],
         no_column: &[],
     };
     match parser.document(cx) {
         Ok(parsed) => Ok(parsed),
-        Err(Failure::Syntax(message, at)) => Err(match file {
-            Some(file) => {
-                let (line, column) = position(units, at);
-                error::throw_at(cx, ErrorKind::Syntax, &message, file, line, column)
-            }
-            // `JSON.parse` locates its error in `<input>`, the running
-            // frames after it, as QuickJS's does.
-            None => {
-                let (line, column) = position(units, at);
-                error::throw_located(cx, ErrorKind::Syntax, &message, "<input>", line, column)
-            }
-        }),
+        Err(Failure::Syntax(message, at)) => {
+            let (line, column) = position(parser.source.view(cx.heap), at);
+            Err(error::throw_located(
+                cx,
+                ErrorKind::Syntax,
+                &message,
+                "<input>",
+                line,
+                column,
+            ))
+        }
         Err(Failure::Throw(throw)) => Err(throw),
     }
 }
 
 /// The one-based line and column of unit `at`: LF ends a line.
-fn position(units: &[u16], at: usize) -> (u32, u32) {
-    let before = &units[..at.min(units.len())];
-    let line = before.iter().filter(|&&unit| unit == 0x0a).count() + 1;
-    let start = before
-        .iter()
-        .rposition(|&unit| unit == 0x0a)
-        .map_or(0, |newline| newline + 1);
-    (line as u32, (before.len() - start) as u32 + 1)
+fn position(src: Input<'_>, at: usize) -> (u32, u32) {
+    let (mut line, mut column) = (1, 1);
+    for i in 0..at.min(src.len()) {
+        if src.get(i) == Some(0x0a) {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
 }
 
 /// The value of a JSON module `file` (`extended`: a JSON5 module, QuickJS's
@@ -664,7 +795,7 @@ pub(crate) fn json_module_text(
     extended: bool,
 ) -> Result<Value, Throw> {
     let mut parser = Parser {
-        units: &text.units,
+        source: Source::Module(&text.units),
         cursor: 0,
         records: false,
         extended,
@@ -690,7 +821,7 @@ pub(crate) fn json_module_text(
 
 /// [`position`] where the units of `no_column` add no column.
 fn position_skipping(units: &[u16], at: usize, no_column: &[u32]) -> (u32, u32) {
-    let (line, column) = position(units, at);
+    let (line, column) = position(Input::Wide(units), at);
     let line_start = at + 1 - column as usize;
     let skipped = no_column
         .iter()
@@ -703,10 +834,11 @@ fn position_skipping(units: &[u16], at: usize, no_column: &[u32]) -> (u32, u32) 
 pub(super) fn parse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let text = site.arg(cx, 0);
     let text = ops::to_string(cx, text)?;
-    let units = ops::units(cx.heap, text.as_string().unwrap());
+    cx.heap.roots().push(text);
+    let id = text.as_string().unwrap();
     let reviver = site.arg(cx, 1);
     let revive = ops::is_callable(cx.heap, reviver);
-    let (value, record) = parse_text(cx, &units, revive, None, false, &[])?;
+    let (value, record) = parse_text(cx, id, revive)?;
     if !revive {
         return Ok(value);
     }
@@ -719,15 +851,15 @@ pub(super) fn parse(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let empty = Names::key(cx.realm.names.empty);
     internal::create_data_property(cx, root, empty, value)?;
     let mut reviving = Reviving {
-        units: &units,
+        source: id,
         reviver,
         depth: 0,
     };
     reviving.internalize(cx, root, empty, record.as_ref())
 }
 
-struct Reviving<'a> {
-    units: &'a [u16],
+struct Reviving {
+    source: StringId,
     reviver: Value,
     /// Nested `InternalizeJSONProperty` calls.
     depth: usize,
@@ -738,7 +870,7 @@ struct Reviving<'a> {
 /// recursion reaches within its stack budget (3,630 nested arrays).
 const MAX_REVIVER_DEPTH: usize = 3_631;
 
-impl Reviving<'_> {
+impl Reviving {
     /// `InternalizeJSONProperty(holder, name, reviver)` with the parse
     /// record of the value as parsed, which applies while the value is
     /// unchanged.
@@ -780,7 +912,7 @@ impl Reviving<'_> {
         if let Some(Record::Primitive { start, end, .. }) = record
             && value.as_object().is_none()
         {
-            let source = ops::alloc_units(cx, &self.units[*start..*end])?;
+            let source = super::string::substring_value(cx, self.source, *start, *end)?;
             let key = cx
                 .heap
                 .property_key("source")
@@ -845,11 +977,12 @@ pub(super) fn raw_json(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> 
     let text = site.arg(cx, 0);
     let text = ops::to_string(cx, text)?;
     cx.heap.roots().push(text);
-    let units = ops::units(cx.heap, text.as_string().unwrap());
+    let id = text.as_string().unwrap();
+    let units = Source::Js(id).view(cx.heap);
     let boundary = |unit: u16| matches!(unit, 0x61..=0x7a | 0x30..=0x39 | 0x2d | 0x22);
-    let valid = units.first().is_some_and(|&unit| boundary(unit))
-        && units.last().is_some_and(|&unit| boundary(unit))
-        && parse_text(cx, &units, false, None, false, &[]).is_ok();
+    let valid = units.get(0).is_some_and(boundary)
+        && units.get(units.len() - 1).is_some_and(boundary)
+        && parse_text(cx, id, false).is_ok();
     if !valid {
         return Err(error::throw(
             cx,
@@ -1099,7 +1232,10 @@ impl Serializer {
             self.separator();
             if is_object {
                 let name = super::object::key_string(cx, member)?;
-                quote(&mut self.out, cx.heap.string(name.as_string().unwrap()).repr());
+                quote(
+                    &mut self.out,
+                    cx.heap.string(name.as_string().unwrap()).repr(),
+                );
                 self.out.push(0x3a);
                 if !self.gap.is_empty() {
                     self.out.push(0x20);
@@ -1170,7 +1306,8 @@ impl Serializer {
                         .map_err(|error| error::heap_error(cx, error))?;
                     let raw = internal::get(cx, object, key, value)?;
                     let raw = ops::to_string(cx, raw)?;
-                    self.out.extend(cx.heap.string(raw.as_string().unwrap()).repr().units());
+                    self.out
+                        .extend(cx.heap.string(raw.as_string().unwrap()).repr().units());
                     return Ok(Prepared::Done(true));
                 }
                 _ => {}
@@ -1185,7 +1322,10 @@ impl Serializer {
                 "false"
             }),
             Kind::String => {
-                quote(&mut self.out, cx.heap.string(value.as_string().unwrap()).repr());
+                quote(
+                    &mut self.out,
+                    cx.heap.string(value.as_string().unwrap()).repr(),
+                );
             }
             Kind::Int32 | Kind::Number => {
                 let number = value.as_f64().unwrap();
@@ -1280,7 +1420,7 @@ fn quote(out: &mut Vec<u16>, units: &StringRepr) {
     out.push(0x22);
     let mut index = 0;
     while index < units.len() {
-        #[cfg(not(feature="stock"))]
+        #[cfg(not(feature = "stock"))]
         if let StringRepr::TwoByte(wide) = units
             && wide.len() - index >= 8
         {
@@ -1312,7 +1452,9 @@ fn quote(out: &mut Vec<u16>, units: &StringRepr) {
             0x00..=0x1f | 0xd800..=0xdfff => {
                 out.extend("\\u".encode_utf16());
                 for shift in [12, 8, 4, 0] {
-                    out.push(u16::from(b"0123456789abcdef"[usize::from((unit >> shift) & 15)]));
+                    out.push(u16::from(
+                        b"0123456789abcdef"[usize::from((unit >> shift) & 15)],
+                    ));
                 }
                 continue;
             }

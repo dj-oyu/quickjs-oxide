@@ -81,7 +81,7 @@ pub(crate) fn parse(units: &[u16]) -> f64 {
     parse_trimmed(&text)
 }
 
-fn parse_trimmed(text: &str) -> f64 {
+pub(crate) fn parse_trimmed(text: &str) -> f64 {
     let bytes = text.as_bytes();
     if bytes.len() > 2 && bytes[0] == b'0' {
         let radix = match bytes[1] {
