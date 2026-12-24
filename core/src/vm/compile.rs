@@ -245,6 +245,11 @@ impl<'a> Compiler<'a> {
     /// first. A cap check may collect before the unit is installed.
     pub fn publish(&mut self, mut unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         validate::validate(&unit, &|id| self.units().lookup(id))?;
+        // Discard the SDK text before charging published bytecode. Preserve
+        // debugger coordinates and user source, including dynamic functions.
+        if unit.filename() == Some("app.js") && self.heap.vm.jit.sdk_function(unit.definition()) {
+            unit.metadata_mut().source = None;
+        }
         let dynamic = matches!(self.code, Store::Shared(_));
         if dynamic {
             // A transient clone needs a private, resolved copy. Measure

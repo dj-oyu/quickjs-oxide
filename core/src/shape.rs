@@ -53,6 +53,8 @@ impl PropertyFlags {
     pub const AUTOINIT: u8 = 1 << 4;
     /// Writable, enumerable, configurable data property.
     pub const DEFAULT: PropertyFlags = PropertyFlags::data(true, true, true);
+    /// Ordinary class field: shared recipe or already materialized function.
+    pub(crate) const DEFERRED_FIELD: Self = Self::DEFAULT.with(Self::AUTOINIT);
 
     pub const fn data(writable: bool, enumerable: bool, configurable: bool) -> Self {
         PropertyFlags(
@@ -452,6 +454,7 @@ impl Dictionary {
 }
 
 pub struct Shape {
+    key_mask:u32,
     /// Transition-tree parent; `None` for roots and dictionary shapes.
     pub parent: Option<ShapeId>,
     /// The property this node adds (meaningless when `count == 0`).
@@ -481,6 +484,7 @@ impl Shape {
             key: PropertyKey::index(0).unwrap(),
             flags: PropertyFlags::DEFAULT,
             slot: NONE,
+            key_mask:0,
             count: 0,
             width: 0,
             prototype,
@@ -550,7 +554,7 @@ impl Heap {
         need: &Need,
     ) -> ShapeId {
         let key = (prototype.map_or(NONE, |p| p.0), kind);
-        if let Some((cached, shape)) = self.last_root
+        if let Some((cached, shape)) = self.last_root[((key.0 as usize) ^ (kind as usize * 5)) & 15]
             && cached == key
         {
             return shape;
@@ -567,7 +571,7 @@ impl Heap {
         need: &Need,
     ) -> ShapeId {
         if let Some(&shape) = self.shape_roots.get(&key) {
-            self.last_root = Some((key, shape));
+            self.last_root[((key.0 as usize) ^ (kind as usize * 5)) & 15] = Some((key, shape));
             return shape;
         }
         if let Some(prototype) = prototype {
@@ -597,7 +601,7 @@ impl Heap {
         if cache {
             self.shape_roots.insert(key, shape);
         }
-        self.last_root = Some((key, shape));
+        self.last_root[((key.0 as usize) ^ (kind as usize * 5)) & 15] = Some((key, shape));
         shape
     }
 
@@ -632,6 +636,7 @@ impl Heap {
         child.flags = flags;
         child.slot = parent.width;
         child.count = parent.count + 1;
+        child.key_mask=parent.key_mask | 1u32.wrapping_shl(key.raw());
         child.width = parent.width + flags.width();
         let child = ShapeId(self.shapes.alloc(child, &mut self.gc.room));
         // A replay has already passed its safepoint for all the remaining
@@ -696,6 +701,8 @@ impl Heap {
         if let Some(dictionary) = &record.dictionary {
             return dictionary.find(key);
         }
+        // Only transition shapes. A set bit still needs an exact lookup.
+        if record.key_mask & 1u32.wrapping_shl(key.raw())==0 {return None}
         if record.count > TABLE_THRESHOLD {
             return match record.table.get() {
                 Some(table) => table.get(&key).copied(),
@@ -936,14 +943,26 @@ impl Heap {
         self.values.set_at(header.slots_start + slot, value);
     }
 
+    /// Never expose a lexical scope to a reader that cannot materialize it.
+    #[inline]
+    pub(crate) fn visible_slot(&self, o: ObjectId, slot: u32, flags: PropertyFlags) -> Value {
+        let v = self.get_slot(o, slot);
+        if flags == PropertyFlags::DEFERRED_FIELD
+            && v.as_object().is_some_and(|id| self.object_kind(id) == ObjectKind::Scope)
+        {
+            return Value::UNDEFINED;
+        }
+        v
+    }
+
     /// The first stored slot of a named property, following the prototype
     /// chain. Use [`crate::Runtime::get`] to resolve lazy methods, pending
     /// closure properties and accessors.
     pub fn get_property(&self, object: ObjectId, key: PropertyKey) -> Option<Value> {
         let mut current = object;
         loop {
-            if let Some((slot, _)) = self.lookup_own(current, key) {
-                return Some(self.get_slot(current, slot));
+            if let Some((slot, flags)) = self.lookup_own(current, key) {
+                return Some(self.visible_slot(current, slot, flags));
             }
             current = self.prototype_of(current)?;
         }
@@ -988,6 +1007,38 @@ impl Heap {
         if let KeyKind::Index(_) = key.kind() {
             self.note_prototype_index(object);
         }
+        if self.try_transition_slots(object, key, flags, values) {
+            return Ok(());
+        }
+        self.add_property_slow(object, key, flags, values)
+    }
+
+    /// For fresh ordinary objects under construction. Index keys still need
+    /// element handling, and a duplicate must go through property definition.
+    #[inline]
+    pub(crate) fn try_init_named(
+        &mut self,
+        object: ObjectId,
+        key: PropertyKey,
+        value: Value,
+    ) -> bool {
+        matches!(key.kind(), KeyKind::String(_))
+            && self.try_transition_slots(
+                object,
+                key,
+                PropertyFlags::DEFAULT,
+                [value, Value::UNDEFINED],
+            )
+    }
+
+    #[inline]
+    fn try_transition_slots(
+        &mut self,
+        object: ObjectId,
+        key: PropertyKey,
+        flags: PropertyFlags,
+        values: [Value; 2],
+    ) -> bool {
         // Fast path: a known transition and free slots. A transition for
         // `key` proves the current shape lacks it (shapes are immutable), so
         // no duplicate check, and nothing is allocated.
@@ -1009,10 +1060,10 @@ impl Heap {
                 if prototype {
                     self.invalidate(object);
                 }
-                return Ok(());
+                return true;
             }
         }
-        self.add_property_slow(object, key, flags, values)
+        false
     }
 
     #[inline(never)]
@@ -1519,6 +1570,37 @@ impl Heap {
             self.forget_chain(object);
         }
         Ok(())
+    }
+
+    /// Snapshot enumerable names directly from an ordinary transition chain.
+    /// Indices need a separate ordering pass. Exotic objects can run user code.
+    pub(crate) fn plain_enumerable_keys(&self, object: ObjectId, out: &mut Vec<PropertyKey>) -> bool {
+        debug_assert!(out.is_empty());
+        let header = self.header(object);
+        if header.kind != ObjectKind::Ordinary || header.has(flags::DICTIONARY)
+            || header.elements().len != 0
+        {
+            return false;
+        }
+        let mut shape = self.shape(header.shape);
+        out.reserve(shape.count as usize);
+        while let Some(parent) = shape.parent {
+            if shape.flags.has(PropertyFlags::ENUMERABLE) {
+                match shape.key.kind() {
+                    KeyKind::Symbol(_) => {}
+                    KeyKind::String(id) if self.strings.get(id.0).array_index == NONE => {
+                        out.push(shape.key);
+                    }
+                    _ => {
+                        out.clear();
+                        return false;
+                    }
+                }
+            }
+            shape = self.shape(parent);
+        }
+        out.reverse();
+        true
     }
 
     /// Own keys in `[[OwnPropertyKeys]]` order: array indices ascending

@@ -211,6 +211,11 @@ impl ObjectHeader {
 }
 
 impl Record for ObjectHeader {
+    const HEADER: bool = true;
+    fn after_relocation() {
+        super::epoch::invalidate_fields();
+    }
+
     fn vacant() -> Self {
         ObjectHeader::new(
             ObjectKind::Free,

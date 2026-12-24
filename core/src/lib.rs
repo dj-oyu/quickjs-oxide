@@ -4,7 +4,7 @@
 //! embedder's entries. See `core/README.md`.
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 extern crate alloc;
 
@@ -39,3 +39,7 @@ pub use value::{
     Value,
 };
 pub use vm::{ErrorKind, Output, Throw};
+
+#[cfg(not(feature="stock"))]
+#[allow(unsafe_code)]
+mod neon;

@@ -16,6 +16,10 @@ use super::gc::Room;
 
 /// A record stored in an [`Arena`].
 pub trait Record {
+    /// Only records with a base borrowed by native code need to revoke it.
+    fn after_relocation() {}
+    const HEADER: bool = false;
+
     /// The poison value written over a freed slot. It must own no heap memory.
     fn vacant() -> Self;
 
@@ -112,6 +116,7 @@ impl<T: Record> Default for Arena<T> {
 }
 
 impl<T: Record> Arena<T> {
+    pub(crate) fn jit_base(&self)->u64{self.records.as_ptr() as u64}
     pub fn new() -> Self {
         Arena {
             records: Vec::new(),
@@ -176,7 +181,11 @@ impl<T: Record> Arena<T> {
             let unit = mem::size_of::<T>().max(1);
             let old = self.records.capacity();
             let capacity = room.grown_capacity(old, old + 1, unit);
+            let old_base = self.records.as_ptr().addr();
             self.records.reserve_exact(capacity - old);
+            if self.records.as_ptr().addr() != old_base {
+                T::after_relocation();
+            }
             let words = self.records.capacity().div_ceil(64);
             self.live.reserve_exact(words - self.live.len());
             self.marks.reserve_exact(words - self.marks.len());
@@ -413,7 +422,14 @@ impl<T: Record> Arena<T> {
         #[cfg(feature = "gc-stress")]
         self.quarantine.truncate(words);
         self.cursor = self.cursor.min(words);
+        if T::HEADER && room.retain_fields {
+            return;
+        }
+        let old_base = self.records.as_ptr().addr();
         self.records.shrink_to(target);
+        if self.records.as_ptr().addr() != old_base {
+            T::after_relocation();
+        }
         let words = self.records.capacity().div_ceil(64);
         self.live.shrink_to(words);
         self.marks.shrink_to(words);
@@ -614,5 +630,21 @@ mod tests {
         let index = arena.alloc(Item(1), &mut Room::unbounded());
         arena.free(index);
         let _ = arena.get(index);
+    }
+}
+
+impl Arena<super::object::ObjectHeader> {
+    #[inline(always)]
+    pub(super) fn init_header(&mut self,room:&mut Room,
+        make:impl FnOnce()->super::object::ObjectHeader)->u32 {
+        let n=self.records.len();
+        if self.free_count!=0 || n==self.records.capacity() || n%64==0 || n>=u32::MAX as usize {
+            return self.alloc(make(),room)
+        }
+        let (word,mask)=bit(n as u32);
+        self.records.push(make());
+        self.live[word]|=mask;
+        self.live_count+=1;
+        n as u32
     }
 }

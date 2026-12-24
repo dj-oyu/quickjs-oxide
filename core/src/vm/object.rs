@@ -164,6 +164,9 @@ pub(crate) fn materialize_value(
     object: ObjectId,
     key: PropertyKey,
 ) -> Result<(), Throw> {
+    if cx.heap.object_kind(object) == ObjectKind::Ordinary {
+        super::interp::jit::resolve_field(cx, object, key)?;
+    }
     if cx.realm.lazy_builtins && cx.heap.is_dictionary(object) {
         return crate::builtins::materialize_method(cx, object, key);
     }
@@ -178,6 +181,9 @@ pub(crate) fn get_own_property(
     object: ObjectId,
     key: PropertyKey,
 ) -> Result<Option<Descriptor>, Throw> {
+    if cx.heap.object_kind(object) == ObjectKind::Ordinary {
+        super::interp::jit::resolve_field(cx, object, key)?;
+    }
     if cx.realm.lazy_builtins && cx.heap.is_dictionary(object) {
         crate::builtins::materialize_method(cx, object, key)?;
     }
@@ -280,7 +286,7 @@ pub(crate) fn ordinary_get_own(
         _ => {}
     }
     let (slot, flags) = heap.lookup_own(object, key)?;
-    let first = heap.get_slot(object, slot);
+    let first = heap.visible_slot(object, slot, flags);
     let second = if flags.has(PropertyFlags::ACCESSOR) {
         heap.get_slot(object, slot + 1)
     } else {
@@ -425,6 +431,10 @@ pub(crate) fn ordinary_define(
     descriptor: &Descriptor,
 ) -> Result<bool, Throw> {
     materialize(cx, object)?;
+    if descriptor.value.is_none() && !descriptor.is_accessor()
+        && cx.heap.object_kind(object) == ObjectKind::Ordinary {
+        super::interp::jit::resolve_field(cx, object, key)?;
+    }
     // All pending methods start configurable. Replacing one outright
     // needs no function. A partial descriptor must retain the old value.
     if cx.realm.lazy_builtins

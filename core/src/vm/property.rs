@@ -70,6 +70,12 @@ fn own_or_pending(
         return Ok(None);
     };
     if property.has(PropertyFlags::AUTOINIT) {
+        if property == PropertyFlags::DEFERRED_FIELD {
+            let v = heap.visible_slot(object, slot, property);
+            if !v.is_undefined() {
+                return Ok(Some(Found::Data(v)));
+            }
+        }
         return Err(Pending);
     }
     Ok(Some(slot_value(heap, object, slot, property)))
@@ -109,6 +115,9 @@ pub(crate) fn peek_data(
     (slot, flags): (u32, PropertyFlags),
 ) -> Value {
     if flags.has(PropertyFlags::AUTOINIT) {
+        if flags == PropertyFlags::DEFERRED_FIELD {
+            return heap.visible_slot(object, slot, flags);
+        }
         if heap.is_dictionary(object) {
             return Value::UNDEFINED;
         }
@@ -794,6 +803,9 @@ fn set_pending(
     value: Value,
     strict: bool,
 ) -> Result<(), Throw> {
+    if let Some((_, PropertyFlags::DEFERRED_FIELD)) = cx.heap.lookup_own(object, key) {
+        return super::object::create_data_property_or_throw(cx, object, key, value);
+    }
     if cx.heap.is_dictionary(object) {
         return cx
             .heap

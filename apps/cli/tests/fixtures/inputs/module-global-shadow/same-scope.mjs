@@ -1,2 +1,0 @@
-var value;
-let value;

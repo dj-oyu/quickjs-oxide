@@ -11,6 +11,7 @@ pub mod atom;
 pub mod bigint;
 pub mod buffer;
 pub mod code;
+pub(crate) mod epoch;
 pub mod gc;
 pub(crate) mod growth;
 pub(crate) mod hash;
@@ -43,6 +44,14 @@ use crate::shape::{Dictionary, PrototypeInfo, STATIC_CELL, Shape, ValidityCell};
 use crate::value::{BigIntId, BytecodeId, ObjectId, ScopeId, ShapeId, StringId, SymbolId, Value};
 use crate::vm::VmStack;
 use crate::vm::ic::IcStore;
+
+/// Split lookup from insertion so the input can borrow the string arena.
+/// Finish immediately on the same heap, before any safepoint.
+pub(crate) enum KeyLookup {
+    Index(PropertyKey),
+    Atom(StringId),
+    New(StringRepr, u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeapError {
@@ -163,7 +172,7 @@ pub struct Heap {
     /// Transition-tree roots by `(prototype index or NONE, kind)`. Weak.
     pub(crate) shape_roots: FxHashMap<(u32, ObjectKind), ShapeId>,
     /// One-entry cache in front of `shape_roots`; cleared by every collection.
-    pub(crate) last_root: Option<((u32, ObjectKind), ShapeId)>,
+    pub(crate) last_root: [Option<((u32, ObjectKind), ShapeId)>; 16],
     /// Weak in key and dependents.
     pub(crate) prototypes: FxHashMap<ObjectId, PrototypeInfo>,
     pub(crate) dependent_bytes: usize,
@@ -196,6 +205,8 @@ pub struct Heap {
     /// `callee`), sloppy then strict: learned from the first of each and
     /// marked as roots.
     pub(crate) arguments_shapes: [Option<ShapeId>; 2],
+    /// Host context captured at reaction registration.
+    pub(crate) async_context: Value,
     /// The job queue: roots until each runs.
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
 }
@@ -254,7 +265,7 @@ impl Heap {
             code: code::DynamicUnits::default(),
             regexps: Default::default(),
             shape_roots: FxHashMap::default(),
-            last_root: None,
+            last_root: [None;16],
             prototypes: FxHashMap::default(),
             dependent_bytes: 0,
             roots: Roots::default(),
@@ -266,6 +277,7 @@ impl Heap {
             closure_shapes: [None; CLOSURE_SHAPES],
             pending_closure_shapes: [None; CLOSURE_SHAPES],
             arguments_shapes: [None; 2],
+            async_context: Value::UNDEFINED,
             jobs: alloc::collections::VecDeque::new(),
         };
         let cell = heap
@@ -311,6 +323,17 @@ impl Heap {
 
     pub fn gc_mut(&mut self) -> &mut GcState {
         &mut self.gc
+    }
+
+    /// Owned ArrayBuffer storage, counted once regardless of the number of views.
+    pub fn buffer_bytes(&self) -> usize {
+        // GC charges each boxed Buffer header too. Report only backing
+        // storage here, keeping the fast rss-only query independent of this walk.
+        let arena = &self.payloads.internals;
+        arena.live_indices().map(|i| match &arena.get(i).data {
+            InternalData::Buffer(buffer) => buffer.owned_bytes(),
+            _ => 0,
+        }).sum()
     }
 
     /// Bytes reserved by every arena, the value heap and the tables beside
@@ -554,15 +577,14 @@ impl Heap {
             },
             &mut self.gc.room,
         );
-        let header = ObjectHeader::new(
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room,||ObjectHeader::new(
             kind,
             shape,
             range,
             Range::EMPTY,
             payload,
             flags::EXTENSIBLE | extra_flags,
-        );
-        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+        ))))
     }
 
     /// The internal record of an object of a kind with internal slots.
@@ -648,11 +670,10 @@ impl Heap {
         let shape = self.root_shape(prototype, kind, &need);
         let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
         let elements = self.values.alloc(element_capacity, &mut self.gc.room);
-        let header = ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE);
-        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room,||ObjectHeader::new(kind, shape, slots, elements, 0, flags::EXTENSIBLE))))
     }
 
-    #[inline]
+    #[inline(always)]
     fn alloc_object_with(
         &mut self,
         kind: ObjectKind,
@@ -694,8 +715,7 @@ impl Heap {
         if kind == ObjectKind::Function {
             object_flags |= flags::CALLABLE;
         }
-        let header = ObjectHeader::new(kind, shape, slots, elements, payload, object_flags);
-        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room,||ObjectHeader::new(kind, shape, slots, elements, payload, object_flags))))
     }
 
     pub fn object_kind(&self, object: ObjectId) -> ObjectKind {
@@ -1136,6 +1156,32 @@ impl Heap {
         Ok(function)
     }
 
+// pending_closure_shapes is rooted by collect_keeping. No temporary
+    // root shape or property storage is needed for this pending function.
+    pub(crate) fn alloc_pending_function(
+        &mut self,
+        shape: ShapeId,
+        scope: Option<ScopeId>,
+        child: BytecodeId,
+        constructor: bool,
+    ) -> Result<ObjectId, HeapError> {
+        let need = Need { objects: 1, functions: 1, ..Need::default() };
+        let keep = scope.map_or(Value::UNDEFINED, |s| Value::object(s.object()));
+        self.safepoint(&need, &[keep])?;
+        debug_assert!(self.pending_closure_shapes.contains(&Some(shape)));
+        debug_assert!(self.payloads.bytecode.is_live(child.0));
+        let record = FunctionRecord {
+            scope: scope.map_or(NONE, |s| s.0),
+            bytecode: child.0, native: NONE, home_object: NONE, fields: NONE,
+        };
+        let payload = self.payloads.functions.alloc(record, &mut self.gc.room);
+        let mut bits = flags::EXTENSIBLE | flags::CALLABLE;
+        if constructor { bits |= flags::CONSTRUCTOR; }
+        Ok(ObjectId(self.objects.init_header(&mut self.gc.room, || {
+            ObjectHeader::new(ObjectKind::Function, shape, Range::EMPTY, Range::EMPTY, payload, bits)
+        })))
+    }
+
     /// A closure over `bytecode`, for `MakeClosure`: no slots, its
     /// properties pending until first used. The record must be reachable
     /// through a rooted function (it is a child of the running function's
@@ -1571,16 +1617,50 @@ impl Heap {
     }
 
     pub fn property_key_units(&mut self, units: &[u16]) -> Result<PropertyKey, HeapError> {
-        self.key_for_repr(StringRepr::from_units(units))
+        let key = self.lookup_units(units);
+        self.finish_key(key)
+    }
+
+    pub(crate) fn lookup_units(&self, units: &[u16]) -> KeyLookup {
+        if let Some(key) = string::array_index(units.len(), units.iter().copied())
+            .and_then(PropertyKey::index)
+        {
+            return KeyLookup::Index(key);
+        }
+        let hash = string::content_hash(units.iter().copied());
+        match self.atoms.find_units(&self.strings, units, hash) {
+            Some(id) => KeyLookup::Atom(id),
+            None => KeyLookup::New(StringRepr::from_units(units), hash),
+        }
+    }
+
+    pub(crate) fn lookup_latin1(&self, bytes: &[u8]) -> KeyLookup {
+        let units = || bytes.iter().map(|&byte| u16::from(byte));
+        if let Some(key) = string::array_index(bytes.len(), units()).and_then(PropertyKey::index) {
+            return KeyLookup::Index(key);
+        }
+        let hash = string::content_hash(units());
+        match self.atoms.find_one_byte(&self.strings, bytes, hash) {
+            Some(id) => KeyLookup::Atom(id),
+            None => KeyLookup::New(StringRepr::OneByte(bytes.into()), hash),
+        }
+    }
+
+    pub(crate) fn finish_key(&mut self, lookup: KeyLookup) -> Result<PropertyKey, HeapError> {
+        match lookup {
+            KeyLookup::Index(key) => Ok(key),
+            KeyLookup::Atom(id) => {
+                self.retain_atom(id);
+                Ok(PropertyKey::atom(id))
+            }
+            KeyLookup::New(repr, hash) => self.insert_atom(repr, hash).map(PropertyKey::atom),
+        }
     }
 
     /// [`Self::property_key`] for the Latin-1 string `bytes`.
     pub fn property_key_latin1(&mut self, bytes: &[u8]) -> Result<PropertyKey, HeapError> {
-        let units = || bytes.iter().map(|&byte| u16::from(byte));
-        if let Some(key) = string::array_index(bytes.len(), units()).and_then(PropertyKey::index) {
-            return Ok(key);
-        }
-        Ok(PropertyKey::atom(self.intern_latin1(bytes)?))
+        let key = self.lookup_latin1(bytes);
+        self.finish_key(key)
     }
 
     pub fn alloc_symbol(

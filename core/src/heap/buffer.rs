@@ -153,6 +153,7 @@ impl Buffer {
     /// the heap can admit a private copy before taking this borrow.
     #[inline]
     pub fn write(&mut self, offset: usize, data: &[u8]) {
+        super::epoch::invalidate_buffers();
         if data.is_empty() {
             return;
         }
@@ -170,6 +171,7 @@ impl Buffer {
     /// Copies `len` bytes within an already writable buffer (`memmove`).
     /// The same range and storage requirements as [`Self::write`] apply.
     pub fn copy_within(&mut self, from: usize, to: usize, len: usize) {
+        super::epoch::invalidate_buffers();
         if len == 0 {
             return;
         }
@@ -194,6 +196,7 @@ impl Buffer {
     }
 
     pub fn owned_slice_mut(&mut self) -> Option<&mut Vec<u8>> {
+        super::epoch::invalidate_buffers();
         match &mut self.store {
             Store::Owned(bytes) => Some(bytes),
             Store::Shared(_) | Store::Static(_) => None,

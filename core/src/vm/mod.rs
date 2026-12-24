@@ -117,6 +117,7 @@ pub(crate) struct NativeSite {
 
 /// The register file and the frame table.
 pub struct VmStack {
+    pub(crate) jit: interp::jit::Cache,
     pub(crate) registers: Vec<Value>,
     pub(crate) frames: Vec<Frame>,
     /// `registers[..top]` are roots: the running frame's window and
@@ -182,6 +183,7 @@ pub const INTERRUPT_INTERVAL: u32 = 1_000;
 impl Default for VmStack {
     fn default() -> Self {
         VmStack {
+            jit: Default::default(),
             registers: Vec::new(),
             frames: Vec::new(),
             top: 0,

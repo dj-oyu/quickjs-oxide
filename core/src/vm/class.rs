@@ -22,17 +22,17 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ScopeId, Value};
 
 #[inline]
-fn reg(cx: &Cx<'_>, frame: &Frame, register: u8) -> Value {
+fn reg(cx: &Cx<'_>, frame: &ClassWindow, register: u8) -> Value {
     cx.heap.vm.registers[frame.base as usize + register as usize]
 }
 
 #[inline]
-fn set_reg(cx: &mut Cx<'_>, frame: &Frame, register: u8, value: Value) {
+fn set_reg(cx: &mut Cx<'_>, frame: &ClassWindow, register: u8, value: Value) {
     cx.heap.vm.registers[frame.base as usize + register as usize] = value;
 }
 
 /// Runs one class-family opcode with the root stack cut back afterwards.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn class_op(
     cx: &mut Cx<'_>,
     frame: &Frame,
@@ -40,14 +40,16 @@ pub(super) fn class_op(
     insn: Insn,
 ) -> Result<(), Throw> {
     let mark = cx.heap.roots().mark();
-    let result = class_op_rooted(cx, frame, unit, unit.resolve(insn));
+    let result = class_op_rooted(cx, &ClassWindow{base:frame.base,function:frame.function,argc:frame.argc}, unit, unit.resolve(insn));
     cx.heap.roots().truncate(mark);
     result
 }
 
+struct ClassWindow{base:u32,function:ObjectId,argc:u32}
+#[inline(never)]
 fn class_op_rooted(
     cx: &mut Cx<'_>,
-    frame: &Frame,
+    frame: &ClassWindow,
     unit: &CodeUnit,
     insn: Insn,
 ) -> Result<(), Throw> {
@@ -160,7 +162,7 @@ fn class_op_rooted(
             }
             cx.heap.roots().push(parent);
             let args: Vec<Value> = (0..frame.argc as usize)
-                .map(|index| super::arguments::actual_argument(cx, frame, unit, index))
+                .map(|index| super::arguments::actual_argument(cx, cx.heap.vm.frames.last().unwrap(), unit, index))
                 .collect();
             let result = super::construct(cx, parent, &args, new_target)?;
             set_reg(cx, frame, insn.a, result);
@@ -553,6 +555,9 @@ fn run_initializer(cx: &mut Cx<'_>, initializer: ObjectId, receiver: Value) -> R
             cx.heap
                 .bytecode_unit(crate::value::BytecodeId(record.bytecode)),
         );
+        if super::interp::jit::inline_fields(cx, &unit, receiver) {
+            return Ok(());
+        }
         if unit.has(flags::BRAND)
             && record.home_object != NONE
             && let Some(target) = receiver.as_object()

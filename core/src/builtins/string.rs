@@ -302,11 +302,17 @@ pub(super) fn char_code_at(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         Some(position) => f64::from(position),
         None => integer(cx, position)?,
     };
+    Ok(code_unit_at(cx, string, position))
+}
+
+/// After ToString and ToIntegerOrInfinity, this cannot allocate or call JS.
+#[inline]
+pub(crate) fn code_unit_at(cx: &Cx<'_>, string: StringId, position: f64) -> Value {
     let repr = &cx.heap.string(string).repr();
     if position < 0.0 || position >= repr.len() as f64 {
-        return Ok(Value::number(f64::NAN));
+        return Value::number(f64::NAN);
     }
-    Ok(Value::int32(i32::from(repr.unit(position as usize))))
+    Value::int32(i32::from(repr.unit(position as usize)))
 }
 
 pub(super) fn code_point_at(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
@@ -338,6 +344,10 @@ pub(crate) fn find(haystack: &[u16], needle: &[u16], from: usize) -> Option<usiz
     }
     if needle.len() > haystack.len() {
         return None;
+    }
+    #[cfg(not(feature="stock"))]
+    if haystack.len().saturating_sub(from)>=16 {
+        return crate::neon::text(haystack,needle,from,haystack.len()-needle.len()+1,false);
     }
     (from..=haystack.len() - needle.len()).find(|&at| haystack[at..at + needle.len()] == *needle)
 }
@@ -372,6 +382,11 @@ pub(super) fn last_index_of(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
         return Ok(Value::int32(-1));
     }
     let start = start.min(haystack.len() - needle.len());
+    #[cfg(not(feature="stock"))]
+    if !needle.is_empty() && start>=15 {
+        let hit=crate::neon::text(&haystack,&needle,0,start+1,true);
+        return Ok(Value::int32(hit.map_or(-1,|i|i as i32)));
+    }
     let found = (0..=start)
         .rev()
         .find(|&at| haystack[at..at + needle.len()] == *needle);

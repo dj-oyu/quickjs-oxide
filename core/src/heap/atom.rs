@@ -154,6 +154,19 @@ impl AtomTable {
         })
     }
 
+    pub(super) fn find_units(
+        &self,
+        strings: &Arena<StringRecord>,
+        units: &[u16],
+        hash: u32,
+    ) -> Option<StringId> {
+        self.find_by(hash, |id| {
+            strings.get(id.0).flat().is_some_and(|s| {
+                s.len() == units.len() && s.units().eq(units.iter().copied())
+            })
+        })
+    }
+
     fn find_by(&self, hash: u32, matches: impl Fn(&StringId) -> bool) -> Option<StringId> {
         let bucket = *self.buckets.get(&hash)?;
         if bucket & OVERFLOW == 0 {
