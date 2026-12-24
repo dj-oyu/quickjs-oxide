@@ -1007,6 +1007,38 @@ impl Heap {
         if let KeyKind::Index(_) = key.kind() {
             self.note_prototype_index(object);
         }
+        if self.try_transition_slots(object, key, flags, values) {
+            return Ok(());
+        }
+        self.add_property_slow(object, key, flags, values)
+    }
+
+    /// For fresh ordinary objects under construction. Index keys still need
+    /// element handling, and a duplicate must go through property definition.
+    #[inline]
+    pub(crate) fn try_init_named(
+        &mut self,
+        object: ObjectId,
+        key: PropertyKey,
+        value: Value,
+    ) -> bool {
+        matches!(key.kind(), KeyKind::String(_))
+            && self.try_transition_slots(
+                object,
+                key,
+                PropertyFlags::DEFAULT,
+                [value, Value::UNDEFINED],
+            )
+    }
+
+    #[inline]
+    fn try_transition_slots(
+        &mut self,
+        object: ObjectId,
+        key: PropertyKey,
+        flags: PropertyFlags,
+        values: [Value; 2],
+    ) -> bool {
         // Fast path: a known transition and free slots. A transition for
         // `key` proves the current shape lacks it (shapes are immutable), so
         // no duplicate check, and nothing is allocated.
@@ -1028,10 +1060,10 @@ impl Heap {
                 if prototype {
                     self.invalidate(object);
                 }
-                return Ok(());
+                return true;
             }
         }
-        self.add_property_slow(object, key, flags, values)
+        false
     }
 
     #[inline(never)]

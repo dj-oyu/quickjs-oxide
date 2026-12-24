@@ -4,6 +4,7 @@
 //! `SerializeJSONProperty` over the internal methods, so proxies, getters and
 //! `toJSON` are observed in spec order.
 
+use crate::heap::atom::KeyKind;
 use crate::heap::string::StringRepr;
 use alloc::borrow::ToOwned;
 use alloc::format;
@@ -18,14 +19,15 @@ use crate::heap::object::{InternalTag, ObjectKind};
 use crate::heap::{Heap, HeapError};
 use crate::runtime::{Intrinsic, Names};
 use crate::shape::PropertyFlags;
-use crate::value::StringId;
 use crate::value::{Kind, ObjectId, Value};
+use crate::value::{ShapeId, StringId};
 use crate::vm::native::CallSite;
 use crate::vm::object as internal;
 use crate::vm::{Cx, Throw, error, number, ops, property};
 
 /// QuickJS's nesting limit for `JSON.parse`.
 const MAX_DEPTH: usize = 10_891;
+const INITIAL_SLOTS: u32 = 4;
 
 pub(super) fn install(cx: &mut Cx<'_>) -> Result<(), HeapError> {
     let object_prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
@@ -210,6 +212,42 @@ fn heap_failure(cx: &mut Cx<'_>, error: HeapError) -> Failure {
     Failure::Throw(error::heap_error(cx, error))
 }
 
+// The array keeps the sibling and all parent shapes alive even if parsing
+// the next element triggers GC. Only plain named fields occupy these slots.
+fn sibling_layout(heap: &Heap, value: Value, chain: &mut [ShapeId], used: usize) -> usize {
+    let Some(id) = value.as_object() else {
+        return 0;
+    };
+    let mut next = heap.shape_of(id);
+    if used != 0 && chain[used - 1] == next {
+        return used;
+    }
+    let leaf = heap.shape(next);
+    let count = leaf.count as usize;
+    if leaf.kind != ObjectKind::Ordinary || count > chain.len() {
+        return 0;
+    }
+    for slot in chain[..count].iter_mut().rev() {
+        let shape = heap.shape(next);
+        let Some(parent) = shape.parent else { return 0 };
+        let KeyKind::String(id) = shape.key.kind() else {
+            return 0;
+        };
+        let StringRepr::OneByte(key) = heap.string(id).repr() else {
+            return 0;
+        };
+        // Exact byte matching may bypass string() only for unescaped keys.
+        if shape.flags != PropertyFlags::DEFAULT
+            || key.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        {
+            return 0;
+        }
+        *slot = next;
+        next = parent;
+    }
+    count
+}
+
 impl Parser<'_> {
     fn peek(&self, src: Input<'_>) -> Option<u16> {
         src.get(self.cursor)
@@ -323,7 +361,7 @@ impl Parser<'_> {
     }
 
     fn document(&mut self, cx: &mut Cx<'_>) -> Parsed<(Value, Option<Record>)> {
-        let parsed = self.value(cx, 0)?;
+        let parsed = self.value(cx, 0, &[])?;
         let src = self.source.view(cx.heap);
         self.skip_space(src)?;
         if self.cursor != src.len() {
@@ -332,7 +370,12 @@ impl Parser<'_> {
         Ok(parsed)
     }
 
-    fn value(&mut self, cx: &mut Cx<'_>, depth: usize) -> Parsed<(Value, Option<Record>)> {
+    fn value(
+        &mut self,
+        cx: &mut Cx<'_>,
+        depth: usize,
+        layout: &[ShapeId],
+    ) -> Parsed<(Value, Option<Record>)> {
         let src = self.source.view(cx.heap);
         self.skip_space(src)?;
         let Some(unit) = self.peek(src) else {
@@ -354,7 +397,7 @@ impl Parser<'_> {
                     return self.syntax("stack overflow");
                 }
                 let result = if unit == 0x7b {
-                    self.object(cx, depth)
+                    self.object(cx, depth, layout)
                 } else {
                     self.array(cx, depth)
                 };
@@ -403,12 +446,17 @@ impl Parser<'_> {
         Ok((value, record))
     }
 
-    fn object(&mut self, cx: &mut Cx<'_>, depth: usize) -> Parsed<(Value, Option<Record>)> {
+    fn object(
+        &mut self,
+        cx: &mut Cx<'_>,
+        depth: usize,
+        mut layout: &[ShapeId],
+    ) -> Parsed<(Value, Option<Record>)> {
         self.cursor += 1;
         let prototype = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
         let object = cx
             .heap
-            .alloc_object(ObjectKind::Ordinary, Some(prototype), 4)
+            .alloc_object(ObjectKind::Ordinary, Some(prototype), INITIAL_SLOTS)
             .map_err(|error| heap_failure(cx, error))?;
         cx.heap.roots().push(Value::object(object));
         let mark = cx.heap.roots().mark();
@@ -422,40 +470,84 @@ impl Parser<'_> {
                 if self.is_invalid(self.cursor) {
                     return self.syntax("unexpected character");
                 }
-                let name = match self.peek(src) {
-                    Some(0x22) => self.string(src)?,
-                    Some(0x27) if self.extended => self.string(src)?,
-                    Some(unit) if self.extended && is_identifier_start(unit) => {
-                        let start = self.cursor;
-                        while self.peek(src).is_some_and(is_identifier_continue) {
-                            self.cursor += 1;
-                        }
-                        Token::Plain(src.slice(start, self.cursor))
+                // Advance only on exact matches so a different key, duplicate
+                // or shortened row never needs rollback.
+                let predicted = layout.first().copied().filter(|&next| {
+                    let Input::Latin(bytes) = src else {
+                        return false;
+                    };
+                    let KeyKind::String(id) = cx.heap.shape(next).key.kind() else {
+                        return false;
+                    };
+                    let StringRepr::OneByte(key) = cx.heap.string(id).repr() else {
+                        return false;
+                    };
+                    let pos = self.cursor;
+                    let end = pos + key.len() + 1;
+                    if bytes.get(end) != Some(&b'"')
+                        || bytes[pos] != b'"'
+                        || bytes[pos + 1..end] != **key
+                    {
+                        return false;
                     }
-                    Some(unit) if unit >= 0x80 => return self.syntax("unexpected character"),
-                    None => return self.syntax("expecting property name"),
-                    _ => return self.syntax("expecting property name"),
+                    self.cursor = end + 1;
+                    true
+                });
+                let key = if let Some(next) = predicted {
+                    cx.heap.shape(next).key
+                } else {
+                    layout = &[];
+                    let name = match self.peek(src) {
+                        Some(0x22) => self.string(src)?,
+                        Some(0x27) if self.extended => self.string(src)?,
+                        Some(unit) if self.extended && is_identifier_start(unit) => {
+                            let start = self.cursor;
+                            while self.peek(src).is_some_and(is_identifier_continue) {
+                                self.cursor += 1;
+                            }
+                            Token::Plain(src.slice(start, self.cursor))
+                        }
+                        Some(unit) if unit >= 0x80 => return self.syntax("unexpected character"),
+                        None => return self.syntax("expecting property name"),
+                        _ => return self.syntax("expecting property name"),
+                    };
+                    let lookup = match name {
+                        Token::Plain(Input::Latin(bytes)) => cx.heap.lookup_latin1(bytes),
+                        Token::Plain(Input::Wide(units)) => cx.heap.lookup_units(units),
+                        Token::Escaped(units) => cx.heap.lookup_units(&units),
+                    };
+                    let key = cx
+                        .heap
+                        .finish_key(lookup)
+                        .map_err(|error| heap_failure(cx, error))?;
+                    // Parsing the value allocates; the entry keeps the key too.
+                    if let Some(key) = key.heap_value() {
+                        cx.heap.roots().push(key);
+                    }
+                    key
                 };
-                let lookup = match name {
-                    Token::Plain(Input::Latin(bytes)) => cx.heap.lookup_latin1(bytes),
-                    Token::Plain(Input::Wide(units)) => cx.heap.lookup_units(units),
-                    Token::Escaped(units) => cx.heap.lookup_units(&units),
-                };
-                let key = cx
-                    .heap
-                    .finish_key(lookup)
-                    .map_err(|error| heap_failure(cx, error))?;
-                // Parsing the value allocates; the entry keeps the key too.
-                if let Some(key) = key.heap_value() {
-                    cx.heap.roots().push(key);
-                }
                 let src = self.source.view(cx.heap);
                 self.skip_space(src)?;
                 if !self.eat(src, b':') {
                     return self.syntax("expecting ':'");
                 }
-                let (value, record) = self.value(cx, depth + 1)?;
-                internal::create_data_property(cx, object, key, value)?;
+                let (value, record) = self.value(cx, depth + 1, &[])?;
+                if let Some(next) = predicted {
+                    let slot = cx.heap.shape(next).slot;
+                    if slot < cx.heap.header(object).slots().len {
+                        cx.heap.set_raw_slot(object, slot, value);
+                        cx.heap.objects.get_mut(object.index()).shape = next;
+                    } else {
+                        // An exact prefix proves absence. Grow through the same
+                        // allocation and GC accounting as an unpredicted row.
+                        cx.heap
+                            .add_property(object, key, PropertyFlags::DEFAULT, value)
+                            .map_err(|error| heap_failure(cx, error))?;
+                    }
+                    layout = &layout[1..];
+                } else if !cx.heap.try_init_named(object, key, value) {
+                    internal::create_data_property(cx, object, key, value)?;
+                }
                 match record {
                     Some(record) => entries.push((key, record)),
                     None => cx.heap.roots().truncate(mark),
@@ -486,11 +578,15 @@ impl Parser<'_> {
         cx.heap.roots().push(Value::object(array));
         let mark = cx.heap.roots().mark();
         let mut elements = Vec::new();
+        // Bound speculative capacity and stack cost per nested array.
+        let mut predict = matches!(self.source.view(cx.heap), Input::Latin(_));
+        let mut chain = [ShapeId(0); 8];
+        let mut count = 0;
         let src = self.source.view(cx.heap);
         self.skip_space(src)?;
         if !self.eat(src, b']') {
             loop {
-                let (value, record) = self.value(cx, depth + 1)?;
+                let (value, record) = self.value(cx, depth + 1, &chain[..count])?;
                 cx.heap
                     .push_element(array, value)
                     .map_err(|error| heap_failure(cx, error))?;
@@ -504,6 +600,10 @@ impl Parser<'_> {
                     self.skip_space(src)?;
                     if self.extended && self.eat(src, b']') {
                         break;
+                    }
+                    if predict {
+                        count = sibling_layout(cx.heap, value, &mut chain, count);
+                        predict = count != 0;
                     }
                     continue;
                 }
