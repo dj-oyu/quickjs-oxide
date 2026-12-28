@@ -129,6 +129,14 @@ pub(crate) fn tombstone(internal: &mut super::object::Internal, entry: usize) {
     }
 }
 
+/// A small whole number has only its top bits set as an `f64`. They are folded
+/// down before the multiplication, which keeps zeros at the bottom, and the
+/// top of the product once more after it: the index takes the lowest bits.
+fn mix(bits: u64) -> u32 {
+    let mixed = (bits ^ (bits >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 32) ^ (mixed >> 48)) as u32
+}
+
 impl Heap {
     /// The hash of a key under `SameValueZero`: numbers by value (so `1` and
     /// `1.0` and `-0` and `+0` agree), strings and BigInts by content,
@@ -156,8 +164,7 @@ impl Heap {
             }
             _ => key.bits(),
         };
-        let mixed = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        (mixed >> 32) as u32 ^ mixed as u32
+        mix(bits)
     }
 
     pub(crate) fn table(&self, object: ObjectId) -> &Table {
@@ -606,6 +613,30 @@ mod tests {
             heap.handles().release(root);
             heap.collect();
             assert_eq!(heap.payloads.internals.extra_bytes(), 0);
+        }
+    }
+
+    /// Number keys fill about as many buckets as random ones would (79 % of
+    /// their number, with an index twice as large as that).
+    #[test]
+    fn number_keys_spread() {
+        let sets: [fn(u32) -> f64; 6] = [
+            |i| f64::from(i),
+            |i| -1.0 - f64::from(i),
+            |i| f64::from(i) * 7.0,
+            |i| f64::from(i) * 1024.0,
+            |i| f64::from(i) + 0.5,
+            |i| 1.79e12 + f64::from(i) * 16.0,
+        ];
+        for size in [256usize, 4096, 65536] {
+            for (which, key) in sets.iter().enumerate() {
+                let mut taken = alloc::vec![false; size];
+                for i in 0..size as u32 / 2 {
+                    taken[super::mix(key(i).to_bits()) as usize & (size - 1)] = true;
+                }
+                let places = taken.iter().filter(|&&t| t).count();
+                assert!(places * 100 >= size / 2 * 60, "set {which}: {places} of {}", size / 2);
+            }
         }
     }
 }
