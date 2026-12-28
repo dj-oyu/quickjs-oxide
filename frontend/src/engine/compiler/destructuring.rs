@@ -22,6 +22,7 @@ use crate::engine::compiler::parser::context::ForIterationKind;
 use crate::engine::compiler::parser::context::IdentifierReference;
 use crate::engine::compiler::parser::context::MemberReference;
 use crate::engine::compiler::parser::context::Parser;
+use crate::engine::compiler::parser::lookahead::{BracketFollow, OpenBrackets};
 use crate::engine::compiler::parser::diagnostics::IdentifierContext;
 use crate::engine::compiler::parser::diagnostics::source_offset;
 use crate::engine::compiler::parser::literals::parse_number;
@@ -541,18 +542,25 @@ impl<'source> Parser<'source> {
         .is_some_and(|token| matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal)))
     }
 
+    /// Every array and object literal of an expression asks this, so nested
+    /// ones take the answer from the probe of the outermost.
+    fn literal_is_assignment_pattern(&self, opening: Punctuator) -> bool {
+        if !self.is_punctuator(opening) {
+            return false;
+        }
+        if let Some(follow) = self.bracket_follow(self.current().span.start.byte_offset) {
+            return follow == BracketFollow::Equal;
+        }
+        self.binding_pattern_following_token(opening)
+            .is_some_and(|token| matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal)))
+    }
+
     pub(super) fn array_assignment_pattern_ahead(&self) -> bool {
-        self.is_punctuator(Punctuator::LeftBracket)
-            && self
-                .array_binding_following_token()
-                .is_some_and(|token| matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal)))
+        self.literal_is_assignment_pattern(Punctuator::LeftBracket)
     }
 
     pub(super) fn object_assignment_pattern_ahead(&self) -> bool {
-        self.is_punctuator(Punctuator::LeftBrace)
-            && self
-                .object_binding_following_token()
-                .is_some_and(|token| matches!(token.kind, TokenKind::Punctuator(Punctuator::Equal)))
+        self.literal_is_assignment_pattern(Punctuator::LeftBrace)
     }
 
     pub(super) fn for_array_assignment_pattern_ahead(
@@ -820,6 +828,8 @@ impl<'source> Parser<'source> {
 
         let mut lexer = self.lexer.clone();
         lexer.seek(self.current().span.start);
+        let mut brackets = OpenBrackets::default();
+        self.begin_brackets(self.current().span.start.byte_offset);
         let mut delimiters = self.delimiter_stack();
         let mut goal = LexicalGoal::Div;
         let mut regexp_allowed = true;
@@ -832,6 +842,9 @@ impl<'source> Parser<'source> {
             let Ok(mut token) = self.probe_token(&mut lexer, requested_goal) else {
                 return None;
             };
+            if let Some(start) = brackets.take_closed() {
+                self.record_bracket(start, BracketFollow::of(&token));
+            }
             if requested_goal == LexicalGoal::Div
                 && regexp_allowed
                 && matches!(
@@ -863,26 +876,34 @@ impl<'source> Parser<'source> {
                         return None;
                     }
                     delimiters.push(ForHeadDelimiter::Parenthesis);
+                    brackets.open(&token);
                 }
                 TokenKind::Punctuator(Punctuator::LeftBracket) => {
                     if delimiters.len() >= 255 {
                         return None;
                     }
                     delimiters.push(ForHeadDelimiter::Bracket);
+                    brackets.open(&token);
                 }
                 TokenKind::Punctuator(Punctuator::LeftBrace) => {
                     if delimiters.len() >= 255 {
                         return None;
                     }
                     delimiters.push(ForHeadDelimiter::Brace);
+                    brackets.open(&token);
                 }
                 TokenKind::Punctuator(Punctuator::RightParen) => {
                     if delimiters.pop() != Some(ForHeadDelimiter::Parenthesis) {
                         return None;
                     }
+                    brackets.close();
                     if root == ForHeadDelimiter::Parenthesis && delimiters.is_empty() {
+                        let following = self.probe_token(&mut lexer, LexicalGoal::Div).ok()?;
+                        if let Some(start) = brackets.take_closed() {
+                            self.record_bracket(start, BracketFollow::of(&following));
+                        }
                         return Some(BindingPatternScan {
-                            following: self.probe_token(&mut lexer, LexicalGoal::Div).ok()?,
+                            following,
                             has_object_rest,
                             has_assignment,
                         });
@@ -892,9 +913,14 @@ impl<'source> Parser<'source> {
                     if delimiters.pop() != Some(ForHeadDelimiter::Bracket) {
                         return None;
                     }
+                    brackets.close();
                     if root == ForHeadDelimiter::Bracket && delimiters.is_empty() {
+                        let following = self.probe_token(&mut lexer, LexicalGoal::Div).ok()?;
+                        if let Some(start) = brackets.take_closed() {
+                            self.record_bracket(start, BracketFollow::of(&following));
+                        }
                         return Some(BindingPatternScan {
-                            following: self.probe_token(&mut lexer, LexicalGoal::Div).ok()?,
+                            following,
                             has_object_rest,
                             has_assignment,
                         });
@@ -909,9 +935,14 @@ impl<'source> Parser<'source> {
                     if delimiters.pop() != Some(ForHeadDelimiter::Brace) {
                         return None;
                     }
+                    brackets.close();
                     if root == ForHeadDelimiter::Brace && delimiters.is_empty() {
+                        let following = self.probe_token(&mut lexer, LexicalGoal::Div).ok()?;
+                        if let Some(start) = brackets.take_closed() {
+                            self.record_bracket(start, BracketFollow::of(&following));
+                        }
                         return Some(BindingPatternScan {
-                            following: self.probe_token(&mut lexer, LexicalGoal::Div).ok()?,
+                            following,
                             has_object_rest,
                             has_assignment,
                         });

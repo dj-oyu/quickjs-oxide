@@ -21,6 +21,7 @@ use crate::engine::compiler::parser::builder::FunctionBuilder;
 use crate::engine::compiler::parser::context::AnonymousFunctionDefinition;
 use crate::engine::compiler::parser::context::ForHeadDelimiter;
 use crate::engine::compiler::parser::context::Parser;
+use crate::engine::compiler::parser::lookahead::{BracketFollow, OpenBrackets};
 use crate::engine::compiler::parser::diagnostics::IdentifierContext;
 use crate::engine::compiler::parser::diagnostics::source_offset;
 use crate::engine::compiler::parser::tokens::for_head_regexp_allowed_after;
@@ -351,8 +352,8 @@ impl<'source> Parser<'source> {
     /// can still report the arrow's diagnostic when the program turns out to
     /// be invalid.
     fn parenthesized_arrow_ahead(&self, opening: Span) -> bool {
-        if let Some(arrow) = self.cached_parenthesized_arrow(opening.start.byte_offset) {
-            return arrow;
+        if let Some(follow) = self.bracket_follow(opening.start.byte_offset) {
+            return follow == BracketFollow::Arrow;
         }
         let mut lexer = self.lexer.clone();
         lexer.seek(opening.start);
@@ -430,7 +431,7 @@ impl<'source> Parser<'source> {
 
     /// Scan from just after the `(` at `opening` to its matching `)` and
     /// report whether `=>` follows on the same line. `cache` records the
-    /// nested parentheses' answers for the committed parse.
+    /// nested brackets' answers for the committed parse.
     fn scan_parenthesized_arrow(
         &self,
         mut lexer: Lexer<'source>,
@@ -439,8 +440,11 @@ impl<'source> Parser<'source> {
     ) -> bool {
         let mut delimiters = self.delimiter_stack();
         delimiters.push(ForHeadDelimiter::Parenthesis);
-        let mut parentheses = vec![opening];
-        let mut closed_parenthesis = None;
+        let mut brackets = OpenBrackets::default();
+        brackets.open_at(opening);
+        if cache {
+            self.begin_brackets(opening);
+        }
         let mut goal = LexicalGoal::Div;
         let mut regexp_allowed = true;
         loop {
@@ -449,14 +453,10 @@ impl<'source> Parser<'source> {
             let Ok(mut token) = self.probe_token(&mut lexer, requested_goal) else {
                 return false;
             };
-            if let Some(start) = closed_parenthesis.take()
+            if let Some(start) = brackets.take_closed()
                 && cache
             {
-                self.cache_parenthesized_arrow(
-                    start,
-                    !token.line_terminator_before
-                        && matches!(token.kind, TokenKind::Punctuator(Punctuator::Arrow)),
-                );
+                self.record_bracket(start, BracketFollow::of(&token));
             }
             if requested_goal == LexicalGoal::Div
                 && regexp_allowed
@@ -478,42 +478,43 @@ impl<'source> Parser<'source> {
                         return false;
                     }
                     delimiters.push(ForHeadDelimiter::Parenthesis);
-                    parentheses.push(token.span.start.byte_offset);
+                    brackets.open(&token);
                 }
                 TokenKind::Punctuator(Punctuator::LeftBracket) => {
                     if delimiters.len() >= 255 {
                         return false;
                     }
                     delimiters.push(ForHeadDelimiter::Bracket);
+                    brackets.open(&token);
                 }
                 TokenKind::Punctuator(Punctuator::LeftBrace) => {
                     if delimiters.len() >= 255 {
                         return false;
                     }
                     delimiters.push(ForHeadDelimiter::Brace);
+                    brackets.open(&token);
                 }
                 TokenKind::Punctuator(Punctuator::RightParen) => {
                     if delimiters.pop() != Some(ForHeadDelimiter::Parenthesis) {
                         return false;
                     }
-                    let start = parentheses.pop().expect("balanced parenthesis probe");
+                    brackets.close();
                     if delimiters.is_empty() {
                         let Ok(arrow) = self.probe_token(&mut lexer, LexicalGoal::Div) else {
                             return false;
                         };
-                        let result = !arrow.line_terminator_before
-                            && matches!(arrow.kind, TokenKind::Punctuator(Punctuator::Arrow));
+                        let follow = BracketFollow::of(&arrow);
                         if cache {
-                            self.cache_parenthesized_arrow(start, result);
+                            self.record_bracket(opening, follow);
                         }
-                        return result;
+                        return follow == BracketFollow::Arrow;
                     }
-                    closed_parenthesis = Some(start);
                 }
                 TokenKind::Punctuator(Punctuator::RightBracket) => {
                     if delimiters.pop() != Some(ForHeadDelimiter::Bracket) {
                         return false;
                     }
+                    brackets.close();
                 }
                 TokenKind::Punctuator(Punctuator::RightBrace) => {
                     if delimiters.last() == Some(&ForHeadDelimiter::Template) {
@@ -524,6 +525,7 @@ impl<'source> Parser<'source> {
                     if delimiters.pop() != Some(ForHeadDelimiter::Brace) {
                         return false;
                     }
+                    brackets.close();
                 }
                 TokenKind::Template(part) => match part.kind {
                     TemplatePartKind::Head => {

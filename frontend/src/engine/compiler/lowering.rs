@@ -624,18 +624,18 @@ pub(super) fn lower_unlinked_tree(
             .map(|id| names.js_string(id))
             .transpose()?;
         let debug = match debug_info {
-            DebugInfoMode::Full | DebugInfoMode::StripSource => Some(build_unlinked_debug(
+            DebugInfoMode::Full | DebugInfoMode::SharedSource | DebugInfoMode::StripSource => Some(build_unlinked_debug(
                 &source,
                 located
                     .as_ref()
                     .ok_or_else(|| Error::internal("debug lowering has no source index"))?,
                 filename.clone(),
                 function.source.definition,
-                if debug_info == DebugInfoMode::Full {
-                    function.source.range
-                } else {
-                    None
+                match debug_info {
+                    DebugInfoMode::Full | DebugInfoMode::SharedSource => function.source.range,
+                    _ => None,
                 },
+                debug_info == DebugInfoMode::SharedSource,
                 &lowered_ops.pc_sites,
             )?),
             DebugInfoMode::StripDebug => None,
@@ -1461,6 +1461,7 @@ fn build_unlinked_debug(
     filename: JsString,
     definition: SourceOffset,
     source_range: Option<Range<SourceOffset>>,
+    share_source: bool,
     pc_sites: &[Option<SourceOffset>],
 ) -> Result<UnlinkedFunctionDebug, Error> {
     let carrier = source.carrier();
@@ -1494,6 +1495,7 @@ fn build_unlinked_debug(
         previous_position = Some(position);
     }
 
+    let mut shared = None;
     let source = source_range
         .map(|range| {
             let start = range.start.as_usize();
@@ -1505,18 +1507,25 @@ fn build_unlinked_debug(
             {
                 return Err(Error::internal("function source range is invalid"));
             }
+            if share_source {
+                // The text has as many bytes as its carrier.
+                shared = u32::try_from(start).ok().zip(u32::try_from(end).ok()).map(|(a, b)| a..b);
+                return Ok(None);
+            }
             source
                 .try_range_to_raw_bytes(start..end)
                 .map_err(|_| Error::from(JsStringError::OutOfMemory))?
-                .map(Vec::into_boxed_slice)
+                .map(|text| Some(text.into_boxed_slice()))
                 .ok_or_else(|| Error::internal("function source range is invalid"))
         })
-        .transpose()?;
+        .transpose()?
+        .flatten();
 
     Ok(UnlinkedFunctionDebug {
         filename,
         pc2line: Some(Pc2LineTable::new(definition, entries)),
         source,
+        source_range: shared,
     })
 }
 
@@ -1595,6 +1604,7 @@ mod tests {
                 JsString::from_static("cache.js"),
                 definition,
                 range,
+                false,
                 sites,
             )
         };

@@ -20,6 +20,9 @@ pub enum DebugInfoMode {
     Full,
     /// Keep filename and PC positions but omit authored function source.
     StripSource,
+    /// Like `Full`, but a function only keeps where its source is in the
+    /// text. Whoever lowers it hands over that text once for all functions.
+    SharedSource,
     /// Omit function source and location metadata from the bytecode payload.
     StripDebug,
 }

@@ -287,6 +287,8 @@ pub struct UnlinkedFunctionDebug {
     pub filename: crate::engine::value::JsString,
     pub pc2line: Option<Pc2LineTable>,
     pub source: Option<Box<[u8]>>,
+    /// `SharedSource`: the bytes of the script's text instead of a copy.
+    pub source_range: Option<::core::ops::Range<u32>>,
 }
 
 impl UnlinkedFunction {

@@ -123,16 +123,22 @@ pub(crate) fn lower_script(
     runtime: &mut Runtime,
     script: &UnlinkedFunction,
 ) -> Result<LoweredScript, LowerError> {
-    lower_script_into(&mut runtime.compiler(), script)
+    lower_script_into(&mut runtime.compiler(), script, None)
 }
 
 /// [`lower_script`] into a runtime's [`Compiler`]: from the host before the
 /// program runs, or from a native compiling `eval` code while it runs.
+/// `text`: the whole source, for functions that keep a range of it.
 pub(crate) fn lower_script_into(
     runtime: &mut Compiler<'_>,
     script: &UnlinkedFunction,
+    text: Option<&[u8]>,
 ) -> Result<LoweredScript, LowerError> {
-    lower_script_with(runtime, script, TreeCache::default())
+    let tree = TreeCache {
+        file: text.map(alloc::rc::Rc::from),
+        ..TreeCache::default()
+    };
+    lower_script_with(runtime, script, tree)
 }
 
 /// [`lower_script_into`] for a script the caller no longer needs: each
@@ -177,12 +183,13 @@ fn lower_script_with(
 pub(crate) fn lower_module_tree_into(
     runtime: &mut Compiler<'_>,
     module: &crate::engine::code::module::UnlinkedModule,
+    text: Option<&[u8]>,
 ) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), LowerError> {
     use crate::engine::code::module::{
         ModuleExportTarget, ModuleImportName, ModuleLinkInitializerValue,
     };
     use oxide_core::vm::module as core;
-    let lowered = lower_script_into(runtime, module.function())?;
+    let lowered = lower_script_into(runtime, module.function(), text)?;
     let function = module.function();
     let text = |string: &JsString| String::from_utf16_lossy(&string_units(string));
     let name = |name: &ModuleImportName| match name {
@@ -469,6 +476,8 @@ struct TreeCache {
     /// Each function's source text moved out of an owned tree, in the order
     /// the functions lower (children first); `None` copies it from the tree.
     sources: Option<alloc::vec::IntoIter<Option<Box<[u8]>>>>,
+    /// The text that the functions share (`DebugInfoMode::SharedSource`).
+    file: Option<alloc::rc::Rc<[u8]>>,
 }
 
 /// A [`Lowerer`]'s buffers between functions, empty.
@@ -3670,6 +3679,15 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 .and_then(|debug| debug.source.as_deref())
                 .map(Box::from),
         }
+        .map(oxide_core::bytecode::FunctionSource::Own)
+        .or_else(|| {
+            let range = self.function.debug()?.source_range.clone()?;
+            Some(oxide_core::bytecode::FunctionSource::Part {
+                file: self.tree.file.clone()?,
+                start: range.start,
+                end: range.end,
+            })
+        })
         .filter(|_| !self.is_script);
         let captures = self.captures(parent)?;
         let name = self

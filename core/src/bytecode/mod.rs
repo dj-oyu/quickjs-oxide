@@ -208,6 +208,57 @@ pub enum Capture {
 /// [`CodeUnit::spill_register`] of a unit without a spill scope.
 pub const NO_SPILL: u16 = u16::MAX;
 
+/// The text of a function, in WTF-8 (a lone surrogate of `Function`
+/// constructor source is kept as its three-byte form, as QuickJS's
+/// `JS_ToCStringLen2` keeps it).
+#[derive(Clone, Debug)]
+pub enum FunctionSource {
+    /// A copy of its own.
+    Own(Box<[u8]>),
+    /// A part of the script's text, which all its functions share: it lives
+    /// as long as one of them.
+    Part {
+        file: alloc::rc::Rc<[u8]>,
+        start: u32,
+        end: u32,
+    },
+}
+
+impl FunctionSource {
+    /// Bytes kept for this function alone.
+    fn own_len(&self) -> usize {
+        match self {
+            Self::Own(text) => text.len(),
+            Self::Part { .. } => 0,
+        }
+    }
+}
+
+impl core::ops::Deref for FunctionSource {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Own(text) => text,
+            Self::Part { file, start, end } => {
+                file.get(*start as usize..*end as usize).unwrap_or_default()
+            }
+        }
+    }
+}
+
+impl From<Box<[u8]>> for FunctionSource {
+    fn from(text: Box<[u8]>) -> Self {
+        Self::Own(text)
+    }
+}
+
+impl PartialEq for FunctionSource {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for FunctionSource {}
+
 /// Tables needed by the exception paths, diagnostics and dynamic code.
 /// A stripped function can keep its name without allocating any of these.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -222,10 +273,8 @@ pub struct UnitMetadata {
     /// The one-based line and column of the function's definition, for
     /// `Function.prototype.lineNumber` and `columnNumber`.
     pub definition: Option<(u32, u32)>,
-    /// The function's source text, for `Function.prototype.toString`, in
-    /// WTF-8 (a lone surrogate of `Function` constructor source is kept as
-    /// its three-byte form, as QuickJS's `JS_ToCStringLen2` keeps it).
-    pub source: Option<Box<[u8]>>,
+    /// The function's source text, for `Function.prototype.toString`.
+    pub source: Option<FunctionSource>,
     /// Sorted indices of the calls written as a direct `eval`, which runs as
     /// indirect eval: a backtrace lists no native frame for them, as QuickJS's
     /// direct eval has none.
@@ -260,7 +309,7 @@ impl UnitMetadata {
         size_of::<Self>()
             + core::mem::size_of_val(&*self.handlers)
             + core::mem::size_of_val(&*self.positions)
-            + self.source.as_ref().map_or(0, |source| source.len())
+            + self.source.as_ref().map_or(0, FunctionSource::own_len)
             + core::mem::size_of_val(&*self.direct_eval_sites)
             + core::mem::size_of_val(&*self.atoms)
     }

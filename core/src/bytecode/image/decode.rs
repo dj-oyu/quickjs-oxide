@@ -467,7 +467,7 @@ fn read_unit(
     let line = reader.u32()?;
     let column = reader.u32()?;
     let source = reader.blob()?;
-    let source = (!source.is_empty()).then(|| Box::from(source));
+    let source = (!source.is_empty()).then(|| Box::<[u8]>::from(source).into());
 
     let code = stream.read(reader, keys)?;
     if ic_count as usize > code.len() || flags & !((flags::EVAL << 1) - 1) != 0 {
