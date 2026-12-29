@@ -950,7 +950,14 @@ impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn parse_left_hand_side_expression(
         &mut self,
     ) -> Result<(), Error> {
+        // Only `(o?.m)` hands its chain on. One of an earlier statement, or
+        // inside another primary, has nothing to do with this expression.
+        let grouped = self.is_punctuator(Punctuator::LeftParen);
+        self.current_ir_mut().context.last_optional_chain = None;
         self.parse_primary(true)?;
+        if !grouped {
+            self.current_ir_mut().context.last_optional_chain = None;
+        }
         let mut optional_chain: Option<PendingOptionalChain> = None;
         loop {
             let optional_call = if self.is_punctuator(Punctuator::OptionalChain) {

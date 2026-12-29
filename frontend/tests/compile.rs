@@ -135,3 +135,21 @@ fn leaving_a_for_await_awaits_return() {
         assert_eq!(rt.display(log).unwrap(), "r,s,a,v,r,s,b,r,s,c,d,TypeError");
     }
 }
+
+#[test]
+fn a_chain_ends_with_its_expression() {
+    let source = |text: &str| image(text.as_bytes(), false).is_ok();
+    for text in [
+        "a?.r();a=1", "a?.r;a++", "a?.r;++a", "a?.b;for(a in o);", "a?.b;[a]=o", "[a?.b].c=1",
+        "f(a?.b).c=1", "o[a?.b]=1", "(a?.b).c=1", "a?.b.c;({a}=o)", "a?.b[c?.d]", "c?a?.b:d=1",
+        "`${a?.b}`.c=1", "(()=>a?.b).c=1", "a?.b(c=1)", "for(o[a?.b] of x);", "[o[a?.b]]=x",
+    ] {
+        assert!(source(text), "{text}");
+    }
+    for text in [
+        "a?.b=1", "(a?.b)=1", "a?.b.c+=1", "a?.b++", "++(a?.b)", "for(a?.b of x);", "[a?.b]=x",
+        "a?.b()=1",
+    ] {
+        assert!(!source(text), "{text}");
+    }
+}
