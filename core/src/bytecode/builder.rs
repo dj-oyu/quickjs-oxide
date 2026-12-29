@@ -4,7 +4,7 @@
 //! Each method asserts (in debug builds) that the opcode has the format it is
 //! built with; the publication validator checks the operand values.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use super::{Capture, CodeUnit, CodeUnitId, Format, Handler, Insn, Opcode, UnitMetadata};
 use crate::heap::atom::PropertyKey;
@@ -302,10 +302,8 @@ pub struct UnitLayout {
     pub name_atom: Option<crate::value::StringId>,
     /// The function's `length` property.
     pub length: u16,
-    /// The function's source text, for `Function.prototype.toString`, in
-    /// WTF-8 (a lone surrogate of `Function` constructor source is kept as
-    /// its three-byte form, as QuickJS's `JS_ToCStringLen2` keeps it).
-    pub source: Option<Box<[u8]>>,
+    /// The function's source text, for `Function.prototype.toString`.
+    pub source: Option<super::FunctionSource>,
     /// The script or module the function belongs to.
     pub filename: Option<alloc::rc::Rc<str>>,
 }

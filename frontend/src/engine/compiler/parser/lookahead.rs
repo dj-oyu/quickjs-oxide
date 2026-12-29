@@ -17,12 +17,16 @@
 
 use crate::engine::compiler::arrow::DeclinedArrow;
 use crate::engine::compiler::destructuring::{BindingPatternScan, ParenthesizedParameterScan};
+use crate::engine::compiler::hir::FunctionId;
+use crate::engine::compiler::hir::VReg;
+use crate::engine::compiler::hir::outline::{ForHeadHint, LookaheadBoolHint};
 use crate::engine::compiler::lexer::LexContext;
 use crate::engine::compiler::lexer::LexError;
 use crate::engine::compiler::lexer::Lexer;
 use crate::engine::compiler::lexer::LexicalGoal;
 use crate::engine::compiler::lexer::Punctuator;
 use crate::engine::compiler::lexer::Token;
+use crate::engine::compiler::lexer::TokenKind;
 use crate::engine::compiler::parser::context::ForHeadDelimiter;
 use crate::engine::compiler::parser::context::ForIterationKind;
 use crate::engine::compiler::parser::context::Parser;
@@ -33,11 +37,15 @@ use ::core::cell::{Cell, RefCell};
 /// whole array literal looking for its initializer) stops caching past this
 /// point and the commit path falls back to scanning, which bounds memory and
 /// keeps front invalidation cheap.
-const MAX_ENTRIES: usize = 8 * 1024;
+/// It holds about 200 KB then, which leaves room in the second-level cache of
+/// a small processor; longer windows made no script faster.
+const MAX_ENTRIES: usize = 2 * 1024;
 /// Compact the invalidated prefix once it is at least this large and no
 /// smaller than the live region, keeping `invalidate_before` amortized O(1).
 const COMPACT_MIN_PREFIX: usize = 64;
-const MAX_PARENTHESIS_SUMMARIES: usize = 1024;
+const MAX_SUMMARY_BOOL_HINTS: usize = 8192;
+const MAX_SUMMARY_FOR_HEAD_HINTS: usize = 2048;
+const MAX_BRACKET_SUMMARIES: usize = 16 * 1024;
 
 #[derive(Default)]
 pub(in crate::engine::compiler) struct LookaheadCache<'source> {
@@ -48,11 +56,17 @@ pub(in crate::engine::compiler) struct LookaheadCache<'source> {
     /// Remember the last hit so those scans do not binary-search the entire
     /// window for every token. This is only a hint; every hit checks its key.
     cursor: Cell<usize>,
-    /// Complete nested cover-grammar probes can be reused when real parsing
-    /// reaches the same parentheses. Failed/depth-limited probes are never
-    /// recorded. Context is checked because yield/await affect tokenization.
-    parentheses: FxHashMap<usize, (LexContext, bool)>,
-    parentheses_pruned_at: Option<usize>,
+    /// What follows the closer of each bracket that a probe has passed, by
+    /// the opener's offset. A probe of an outer bracket passes all the inner
+    /// ones, so real parsing finds their answers here instead of scanning
+    /// every nesting level again. Brackets a failed or depth-limited probe
+    /// did not close are never recorded. Context is checked because
+    /// yield/await affect tokenization.
+    brackets: FxHashMap<u32, (LexContext, BracketFollow)>,
+    /// The largest opener recorded: a probe that starts after it needs none
+    /// of the records.
+    brackets_last: usize,
+    brackets_pruned_at: Option<usize>,
     /// The arrow probe that declined at the first token of the
     /// AssignmentExpression being parsed (`arrow.rs`).
     pub(in crate::engine::compiler) declined_arrow: Option<DeclinedArrow<'source>>,
@@ -66,6 +80,70 @@ pub(in crate::engine::compiler) struct LookaheadCache<'source> {
         Option<(usize, LexContext, Option<ForIterationKind>)>,
     /// Empty delimiter stacks for the next probes; see [`DelimiterStack`].
     delimiter_stacks: Vec<Vec<ForHeadDelimiter>>,
+    /// Reusable LIFO scratch stack for call/construct argument `VReg`s.
+    pub(in crate::engine::compiler) call_args_scratch: Vec<VReg>,
+    /// Compilation-wide count of RegExp literals cached during Pass 1.
+    pub(in crate::engine::compiler) regexp_cache_entries: usize,
+    /// Compilation-wide pattern bytes cached during Pass 1.
+    pub(in crate::engine::compiler) regexp_cache_pattern_bytes: usize,
+    /// Pass-1 boolean lookahead decisions (`(...) =>`, `{...}=`, `[...]=`) accumulated across the unit.
+    pub(in crate::engine::compiler) summary_bool_hints: Vec<(FunctionId, LookaheadBoolHint)>,
+    /// Pass-1 `for`-head decisions accumulated across the unit.
+    pub(in crate::engine::compiler) summary_for_head_hints: Vec<(FunctionId, ForHeadHint)>,
+    /// Per-function Pass-1 boolean lookahead hints reused in Pass 2.
+    pub(in crate::engine::compiler) pass2_bool_hints: Vec<LookaheadBoolHint>,
+    pass2_bool_cursor: Cell<usize>,
+    /// Per-function Pass-1 `for`-head hints reused in Pass 2.
+    pub(in crate::engine::compiler) pass2_for_head_hints: Vec<ForHeadHint>,
+    pass2_for_head_cursor: Cell<usize>,
+}
+
+/// The token after a closing bracket, as far as cover grammars ask for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine::compiler) enum BracketFollow {
+    /// `=`: an assignment or binding pattern with an initializer.
+    Equal,
+    /// `=>` on the closer's line: the parameters of an arrow function.
+    Arrow,
+    Other,
+}
+
+impl BracketFollow {
+    pub(in crate::engine::compiler) fn of(token: &Token<'_>) -> Self {
+        match token.kind {
+            TokenKind::Punctuator(Punctuator::Equal) => Self::Equal,
+            TokenKind::Punctuator(Punctuator::Arrow) if !token.line_terminator_before => {
+                Self::Arrow
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The openers a balancing probe is inside of, and the one it just closed.
+#[derive(Default)]
+pub(in crate::engine::compiler) struct OpenBrackets {
+    starts: Vec<usize>,
+    closed: Option<usize>,
+}
+
+impl OpenBrackets {
+    pub(in crate::engine::compiler) fn open(&mut self, token: &Token<'_>) {
+        self.starts.push(token.span.start.byte_offset);
+    }
+
+    pub(in crate::engine::compiler) fn open_at(&mut self, start: usize) {
+        self.starts.push(start);
+    }
+
+    pub(in crate::engine::compiler) fn close(&mut self) {
+        self.closed = self.starts.pop();
+    }
+
+    /// The opener whose closer precedes the token just scanned.
+    pub(in crate::engine::compiler) fn take_closed(&mut self) -> Option<usize> {
+        self.closed.take()
+    }
 }
 
 /// A probe's delimiter stack, taken from the cache's spare stacks and
@@ -193,6 +271,12 @@ impl<'source> LookaheadCache<'source> {
     /// Drops entries that start at or after `start`, used when a goal or
     /// context change makes that whole suffix stale.
     fn invalidate_from(&mut self, start: usize) {
+        if start == 0 {
+            self.entries.clear();
+            self.base = 0;
+            self.cursor.set(0);
+            return;
+        }
         let kept = self.active().partition_point(|entry| entry.start < start);
         self.entries.truncate(self.base + kept);
     }
@@ -244,34 +328,168 @@ impl<'source> Parser<'source> {
         }
     }
 
-    pub(in crate::engine::compiler) fn cached_parenthesized_arrow(
+    pub(in crate::engine::compiler) fn lookup_pass2_bool_hint(
         &self,
         start: usize,
+        context: LexContext,
     ) -> Option<bool> {
+        let start_u32 = u32::try_from(start).ok()?;
+        let cache = self.lookahead.borrow();
+        let hints = &cache.pass2_bool_hints;
+        if hints.is_empty() {
+            return None;
+        }
+        let cursor = cache.pass2_bool_cursor.get();
+        if let Some(hint) = hints.get(cursor)
+            && hint.start == start_u32
+            && hint.context == context
+        {
+            cache.pass2_bool_cursor.set(cursor + 1);
+            return Some(hint.result);
+        }
+        let idx = hints.partition_point(|h| h.start < start_u32);
+        let mut i = idx;
+        while let Some(hint) = hints.get(i) {
+            if hint.start != start_u32 {
+                break;
+            }
+            if hint.context == context {
+                cache.pass2_bool_cursor.set(i + 1);
+                return Some(hint.result);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(in crate::engine::compiler) fn record_summary_bool_hint(
+        &self,
+        start: usize,
+        context: LexContext,
+        result: bool,
+    ) {
+        if !self.is_summary() {
+            return;
+        }
+        let Ok(start_u32) = u32::try_from(start) else {
+            return;
+        };
+        let mut cache = self.lookahead.borrow_mut();
+        if cache.summary_bool_hints.len() < MAX_SUMMARY_BOOL_HINTS {
+            cache.summary_bool_hints.push((
+                self.current_function,
+                LookaheadBoolHint {
+                    start: start_u32,
+                    context,
+                    result,
+                },
+            ));
+        }
+    }
+
+    /// What follows the bracket opened at `start`, if a probe has passed it.
+    pub(in crate::engine::compiler) fn bracket_follow(&self, start: usize) -> Option<BracketFollow> {
         let context = self.lexer.context();
         self.lookahead
             .borrow()
-            .parentheses
-            .get(&start)
-            .filter(|(cached_context, _)| *cached_context == context)
-            .map(|(_, arrow)| *arrow)
+            .brackets
+            .get(&u32::try_from(start).ok()?)
+            .filter(|(recorded, _)| *recorded == context)
+            .map(|(_, follow)| *follow)
     }
 
-    pub(in crate::engine::compiler) fn cache_parenthesized_arrow(&self, start: usize, arrow: bool) {
+    /// Call before a probe that records brackets from `start` on.
+    pub(in crate::engine::compiler) fn begin_brackets(&self, start: usize) {
         let mut cache = self.lookahead.borrow_mut();
-        if cache.parentheses.len() >= MAX_PARENTHESIS_SUMMARIES {
+        if start > cache.brackets_last {
+            cache.brackets.clear();
+            cache.brackets_pruned_at = None;
+        }
+    }
+
+    pub(in crate::engine::compiler) fn record_bracket(&self, start: usize, follow: BracketFollow) {
+        let Ok(key) = u32::try_from(start) else {
+            return;
+        };
+        let mut cache = self.lookahead.borrow_mut();
+        if cache.brackets.len() >= MAX_BRACKET_SUMMARIES {
             let current = self.current().span.start.byte_offset;
-            if cache.parentheses_pruned_at != Some(current) {
-                cache.parentheses.retain(|offset, _| *offset >= current);
-                cache.parentheses_pruned_at = Some(current);
+            if cache.brackets_pruned_at != Some(current) {
+                cache.brackets.retain(|offset, _| *offset as usize >= current);
+                cache.brackets_pruned_at = Some(current);
             }
-            if cache.parentheses.len() >= MAX_PARENTHESIS_SUMMARIES {
+            if cache.brackets.len() >= MAX_BRACKET_SUMMARIES {
                 return;
             }
         }
-        cache
-            .parentheses
-            .insert(start, (self.lexer.context(), arrow));
+        cache.brackets_last = cache.brackets_last.max(start);
+        cache.brackets.insert(key, (self.lexer.context(), follow));
+    }
+
+    pub(in crate::engine::compiler) fn lookup_pass2_for_head_hint(
+        &self,
+        paren_start: usize,
+        context: LexContext,
+    ) -> Option<ForHeadHint> {
+        let start_u32 = u32::try_from(paren_start).ok()?;
+        let cache = self.lookahead.borrow();
+        let hints = &cache.pass2_for_head_hints;
+        if hints.is_empty() {
+            return None;
+        }
+        let cursor = cache.pass2_for_head_cursor.get();
+        if let Some(hint) = hints.get(cursor)
+            && hint.paren_start == start_u32
+            && hint.context == context
+        {
+            cache.pass2_for_head_cursor.set(cursor + 1);
+            return Some(*hint);
+        }
+        let idx = hints.partition_point(|h| h.paren_start < start_u32);
+        let mut i = idx;
+        while let Some(hint) = hints.get(i) {
+            if hint.paren_start != start_u32 {
+                break;
+            }
+            if hint.context == context {
+                cache.pass2_for_head_cursor.set(i + 1);
+                return Some(*hint);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(in crate::engine::compiler) fn record_summary_for_head_hint(
+        &self,
+        paren_start: usize,
+        context: LexContext,
+        has_semicolon: bool,
+        inner_start: Option<usize>,
+        iteration_hint: Option<ForIterationKind>,
+    ) {
+        if !self.is_summary() {
+            return;
+        }
+        let (Ok(paren_start), Ok(inner_start)) = (
+            u32::try_from(paren_start),
+            u32::try_from(inner_start.unwrap_or(0)),
+        ) else {
+            return;
+        };
+        let mut cache = self.lookahead.borrow_mut();
+        if cache.summary_for_head_hints.len() < MAX_SUMMARY_FOR_HEAD_HINTS {
+            cache.summary_for_head_hints.push((
+                self.current_function,
+                ForHeadHint {
+                    paren_start,
+                    context,
+                    has_semicolon,
+                    inner_start,
+                    iteration_hint,
+                },
+            ));
+        }
     }
 
     /// One memoized probe step: scan `goal` from the probe lexer's current
@@ -314,6 +532,7 @@ impl<'source> Parser<'source> {
     /// committed cursor is monotone between explicit rewinds, so entries
     /// before it can be discarded and the first remaining entry usually hits.
     /// Rewinds safely miss and rescan when their old entries were discarded.
+    #[inline]
     pub(in crate::engine::compiler) fn take_lookahead(
         &mut self,
         start: usize,
@@ -321,6 +540,9 @@ impl<'source> Parser<'source> {
         context: LexContext,
     ) -> bool {
         let cache = self.lookahead.get_mut();
+        if cache.base == cache.entries.len() {
+            return false;
+        }
         cache.invalidate_before(start);
         let Some(entry) = cache.active().first() else {
             return false;

@@ -15,7 +15,7 @@ use core::cmp::Ordering;
 
 use super::arguments;
 use super::error::{self, ErrorKind};
-use super::ic::{self, FIELD_NO_SITE, GLOBAL_NO_SITE, IcEntry, IcKind};
+use super::ic::{self, FIELD_NO_SITE, GLOBAL_NO_SITE, IcEntry, IcKind, IcSite};
 use super::native::{self, CallSite};
 use super::number;
 use super::ops::{self, Arith, Relation, Unary};
@@ -382,12 +382,12 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             let value = reg(cx, insn.a);
             let object = value.as_object().expect("a literal object");
             let creator = unit.code[insn.imm as usize];
-            let site = unit.active_ic_base() + creator.c as usize;
+            let site = IcSite::at(unit.active_ic_base() + creator.c as usize, insn.imm);
             let shape = cx.heap.shape_of(object).index();
-            if creator.c == FIELD_NO_SITE || cx.heap.ics.entry(site).w0 != shape {
+            if creator.c == FIELD_NO_SITE || cx.heap.ics.entry(site.index).w0 != shape {
                 let filled = creator.c != FIELD_NO_SITE
                     && cx.heap.ics.record(
-                        site,
+                        site.index,
                         IcEntry {
                             w0: shape,
                             w1: NONE,
@@ -395,7 +395,7 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
                             w3: NONE,
                         },
                     );
-                cx.heap.ics.count_miss(site, filled);
+                cx.heap.count_ic_miss(site, IcKind::Literal, filled);
             }
             (insn.a, value)
         }
@@ -728,7 +728,7 @@ fn construct_this(
     function: Value,
     unit: &CodeUnit,
     at: usize,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Result<(Value, Value), Throw> {
     if !unit.has(flags::CONSTRUCTOR) {
         return Err(error::not_a_constructor(cx, function));
@@ -879,7 +879,7 @@ fn enter_callee<const CONSTRUCT: bool, const TAIL: bool>(
     frame: &Frame,
     function: Value,
     mut this: Value,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Entry {
     let at = frame.base as usize;
     let mut new_target = Value::UNDEFINED;
@@ -1460,7 +1460,7 @@ fn construct_receiver(
     constructor: ObjectId,
     new_target: Value,
     this_slots: u16,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Result<Value, Throw> {
     let Some(site) = site else {
         if new_target != Value::object(constructor) {
@@ -1475,7 +1475,7 @@ fn construct_receiver(
         let prototype = property::get_value(cx, constructor, Names::key(names.prototype))?;
         return alloc_receiver(cx, prototype, u32::from(this_slots));
     };
-    let entry = cx.heap.ics.entries[site];
+    let entry = cx.heap.ics.entries[site.index];
     let heap = &*cx.heap;
     let shape = heap.shape_of(constructor).index();
     let (prototype, slots) = if shape == entry.w0 {
@@ -1502,12 +1502,12 @@ fn construct_receiver(
                     w2: slots,
                     w3: NONE,
                 };
-                let filled = cx.heap.ics.record(site, fill);
-                cx.heap.ics.count_miss(site, filled);
+                let filled = cx.heap.ics.record(site.index, fill);
+                cx.heap.count_ic_miss(site, IcKind::Construct, filled);
                 (prototype, slots)
             }
             _ => {
-                cx.heap.ics.count_miss(site, false);
+                cx.heap.count_ic_miss(site, IcKind::Construct, false);
                 (property::get_value(cx, constructor, key)?, slots)
             }
         }
@@ -1582,7 +1582,7 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame) {
 /// lexical binding in the TDZ throws and is not cached; anything else (an
 /// accessor, a global found on `%Object.prototype%`) is read uncached.
 #[inline(never)]
-fn get_global(cx: &mut Cx<'_>, insn: Insn, site: usize) -> Result<Value, Throw> {
+fn get_global(cx: &mut Cx<'_>, insn: Insn, site: IcSite) -> Result<Value, Throw> {
     let key = insn.key();
     let global = cx.realm.global();
     let lexical = cx.realm.intrinsic(Intrinsic::GlobalLexical);
@@ -1593,7 +1593,7 @@ fn get_global(cx: &mut Cx<'_>, insn: Insn, site: usize) -> Result<Value, Throw> 
         {
             let value = heap.get_slot(holder, slot);
             if value.is_empty() {
-                cx.heap.ics.count_miss(site, false);
+                cx.heap.count_ic_miss(site, IcKind::Global, false);
                 return Err(key_error(
                     cx,
                     ErrorKind::Reference,
@@ -1603,12 +1603,13 @@ fn get_global(cx: &mut Cx<'_>, insn: Insn, site: usize) -> Result<Value, Throw> 
                 ));
             }
             let entry = global_entry(heap, holder, slot, property);
-            let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
-            cx.heap.ics.count_miss(site, filled);
+            let filled =
+                insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site.index, entry);
+            cx.heap.count_ic_miss(site, IcKind::Global, filled);
             return Ok(value);
         }
     }
-    cx.heap.ics.count_miss(site, false);
+    cx.heap.count_ic_miss(site, IcKind::Global, false);
     match property::lookup(cx.heap, &cx.realm.names, global, key) {
         property::Lookup::Hit(found) => property::value_of(cx, Some(found), Value::object(global)),
         property::Lookup::Exotic(holder) => {
@@ -1646,14 +1647,14 @@ fn set_global(
     insn: Insn,
     value: Value,
     strict: bool,
-    site: usize,
+    site: IcSite,
 ) -> Result<(), Throw> {
     let key = insn.key();
     let global = cx.realm.global();
     let lexical = cx.realm.intrinsic(Intrinsic::GlobalLexical);
     if let Some((slot, property)) = cx.heap.lookup_own(lexical, key) {
         if cx.heap.get_slot(lexical, slot).is_empty() {
-            cx.heap.ics.count_miss(site, false);
+            cx.heap.count_ic_miss(site, IcKind::Global, false);
             return Err(key_error(
                 cx,
                 ErrorKind::Reference,
@@ -1663,13 +1664,13 @@ fn set_global(
             ));
         }
         if !property.has(PropertyFlags::WRITABLE) {
-            cx.heap.ics.count_miss(site, false);
+            cx.heap.count_ic_miss(site, IcKind::Global, false);
             return Err(key_error(cx, ErrorKind::Type, insn, "'", "' is read-only"));
         }
         cx.heap.set_slot(lexical, slot, value);
         let entry = global_entry(cx.heap, lexical, slot, property);
-        let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site, entry);
-        cx.heap.ics.count_miss(site, filled);
+        let filled = insn.site() != Some(GLOBAL_NO_SITE) && cx.heap.ics.record(site.index, entry);
+        cx.heap.count_ic_miss(site, IcKind::Global, filled);
         return Ok(());
     }
     if strict && !property::has(cx, global, key)? {
@@ -1690,11 +1691,11 @@ fn set_global(
                 && !property.has(PropertyFlags::ACCESSOR) =>
         {
             let entry = global_entry(heap, global, slot, property);
-            heap.ics.record(site, entry)
+            heap.ics.record(site.index, entry)
         }
         _ => false,
     };
-    heap.ics.count_miss(site, filled);
+    heap.count_ic_miss(site, IcKind::Global, filled);
     Ok(())
 }
 
@@ -1955,7 +1956,7 @@ fn invoke<'a, const CONSTRUCT: bool, const TAIL: bool>(
     mut argc: usize,
     pc: usize,
     dst: u8,
-    site: Option<usize>,
+    site: Option<IcSite>,
 ) -> Called<'a> {
     let frame = top_frame(&cx.heap.vm.frames);
     let base = frame.base as usize;
@@ -2057,7 +2058,10 @@ fn special_call<'a>(
             } else {
                 (
                     insn.c as usize,
-                    Some(unit.active_ic_base() + insn.imm as usize),
+                    Some(IcSite::before(
+                        unit.active_ic_base() + insn.imm as usize,
+                        pc,
+                    )),
                 )
             };
             invoke::<true, false>(
@@ -2690,7 +2694,17 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             continue 'dispatch;
                         }
                         let fill = insn.c != FIELD_NO_SITE;
-                        write!('dispatch, insn.a, property::get_cached(cx, object, unit.resolve(insn).key(), site, fill))
+                        write!(
+                            'dispatch,
+                            insn.a,
+                            property::get_cached(
+                                cx,
+                                object,
+                                unit.resolve(insn).key(),
+                                IcSite::before(site, pc),
+                                fill
+                            )
+                        )
                     }
                     Opcode::SetField => {
                         let insn = *insn;
@@ -2716,7 +2730,7 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             unit.resolve(insn).key(),
                             value,
                             unit.has(flags::STRICT),
-                            site,
+                            IcSite::before(site, pc),
                             fill,
                         )
                     }
@@ -2832,7 +2846,11 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             cx.heap.ics.count_hit(IcKind::Global);
                             continue 'dispatch;
                         }
-                        write!('dispatch, insn.a, get_global(cx, unit.resolve(*insn), site))
+                        write!(
+                            'dispatch,
+                            insn.a,
+                            get_global(cx, unit.resolve(*insn), IcSite::before(site, pc))
+                        )
                     }
                     Opcode::SetGlobal => {
                         let value = reg!(insn.a);
@@ -2851,7 +2869,7 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             unit.resolve(*insn),
                             value,
                             unit.has(flags::STRICT),
-                            site,
+                            IcSite::before(site, pc),
                         )
                     }
                     Opcode::DefineGlobal => {

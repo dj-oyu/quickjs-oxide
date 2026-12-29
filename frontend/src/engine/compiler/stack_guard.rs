@@ -47,7 +47,7 @@ const PARSER_THREAD_FALLBACK: usize = if cfg!(target_family = "wasm") {
 /// Native stack a parse may consume on a main thread whose RLIMIT_STACK is
 /// `unlimited`. The growable `[stack]` mapping has no known floor then; this
 /// stays below the common 8 MiB main-thread stack.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 const PARSER_UNLIMITED_MAIN_GROWTH: usize = if cfg!(debug_assertions) {
     1024 * 1024
 } else {
@@ -62,7 +62,7 @@ const DECLARED_STACK_SLACK: usize = 128 * 1024;
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 struct StackRegion {
     low: usize,
     high: usize,
@@ -70,13 +70,13 @@ struct StackRegion {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 struct LinuxStackMetadata {
     region: Option<StackRegion>,
     rlimit_soft: Option<usize>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
     /// /proc describes the current thread's stack mapping. Read it once per
     /// thread rather than once per Parser: eval, Function and module
@@ -152,7 +152,7 @@ fn current_stack_address() -> usize {
 /// conservative default for threads of unknown size.
 pub(crate) fn declare_thread_stack(_:usize) {}
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn parse_linux_stack_metadata(entry: usize, maps: &str, limits: &str) -> LinuxStackMetadata {
     let rlimit_soft = limits
         .lines()
@@ -178,7 +178,7 @@ fn parse_linux_stack_metadata(entry: usize, maps: &str, limits: &str) -> LinuxSt
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn linux_stack_metadata(entry: usize) -> LinuxStackMetadata {
     LINUX_STACK_METADATA.with(|cached| {
         if let Some(metadata) = cached.get() {
@@ -198,7 +198,7 @@ fn linux_stack_metadata(entry: usize) -> LinuxStackMetadata {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn metadata_floor(entry: usize, metadata: LinuxStackMetadata) -> usize {
     let thread_fallback = entry.saturating_sub(PARSER_THREAD_FALLBACK);
     let Some(region) = metadata.region else {
@@ -221,12 +221,12 @@ fn metadata_floor(entry: usize, metadata: LinuxStackMetadata) -> usize {
     region.low.max(thread_fallback)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn stack_floor(entry: usize) -> usize {
     metadata_floor(entry, linux_stack_metadata(entry))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(test, target_os = "linux")))]
 fn stack_floor(entry: usize) -> usize {
     entry.saturating_sub(PARSER_THREAD_FALLBACK)
 }
@@ -245,7 +245,7 @@ pub(crate) fn available_stack() -> (usize, bool) {
     {
         return (entry - floor, true);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     let floor = {
         let metadata = linux_stack_metadata(entry);
         match metadata.region {
@@ -255,7 +255,7 @@ pub(crate) fn available_stack() -> (usize, bool) {
             _ => metadata_floor(entry, metadata),
         }
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(test, target_os = "linux")))]
     let floor = stack_floor(entry);
     (entry.saturating_sub(floor), false)
 }
@@ -371,7 +371,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     #[test]
     fn unlimited_main_stack_is_classified_as_unknown() {
         let entry = 0x7fff_f000_usize;
@@ -388,7 +388,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     #[test]
     fn thread_mappings_bound_the_floor_without_extending_it() {
         let entry = 0x7000_0000_usize;
@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(metadata_floor(entry, small), 0x6ffc_0000);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     #[test]
     fn linux_stack_metadata_is_loaded_once_per_thread() {
         ::core::thread::spawn(|| {

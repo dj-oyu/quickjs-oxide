@@ -712,7 +712,7 @@ fn execute_opcode<const FAST: bool>(
                                     break 'dispatch;
                                 }
                                 let fill = insn.c != FIELD_NO_SITE;
-                                write!('dispatch, insn.a, property::get_cached(cx, object, unit.resolve(insn).key(), site, fill))
+                                write!('dispatch, insn.a, property::get_cached(cx, object, unit.resolve(insn).key(), IcSite::before(site, pc), fill))
                             }
                         }
                         Opcode::SetField => {
@@ -740,7 +740,7 @@ fn execute_opcode<const FAST: bool>(
                                     unit.resolve(insn).key(),
                                     value,
                                     unit.has(flags::STRICT),
-                                    site,
+                                    IcSite::before(site, pc),
                                     fill,
                                 )
                             }
@@ -873,7 +873,7 @@ fn execute_opcode<const FAST: bool>(
                                     cx.heap.ics.count_hit(IcKind::Global);
                                     break 'dispatch;
                                 }
-                                write!('dispatch, insn.a, get_global(cx, unit.resolve(*insn), site))
+                                write!('dispatch, insn.a, get_global(cx, unit.resolve(*insn), IcSite::before(site, pc)))
                             }
                         }
                         Opcode::SetGlobal => {
@@ -893,7 +893,7 @@ fn execute_opcode<const FAST: bool>(
                                 unit.resolve(*insn),
                                 value,
                                 unit.has(flags::STRICT),
-                                site,
+                                IcSite::before(site, pc),
                             )
                         }
                         Opcode::DefineGlobal => {
