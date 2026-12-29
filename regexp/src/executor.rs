@@ -16,8 +16,8 @@ use core::ops::Range;
 use super::{CharacterRange, ClassRepeat, CompiledRegExp, Instruction, RegExpFlags};
 use crate::unicode::case::regexp_canonicalize as canonicalize;
 
-const INTERRUPT_POLL_INTERVAL: u32 = 10_000;
-const REQUIRED_PREFILTER_DELAY: u32 = 128;
+pub(crate) const INTERRUPT_POLL_INTERVAL: u32 = 10_000;
+pub(crate) const REQUIRED_PREFILTER_DELAY: u32 = 128;
 
 /// One successful match. Every range is measured in UTF-16 code units.
 /// Capture zero is the complete match; an unmatched group is `None`.
@@ -184,11 +184,18 @@ pub fn execute_with_interrupt<F>(
     program: &CompiledRegExp,
     input: &[u16],
     start: usize,
-    interrupted: F,
+    mut interrupted: F,
 ) -> Result<Option<RegExpMatch>, ExecError>
 where
     F: FnMut() -> bool,
 {
+    if program.fast().is_some() {
+        let mut lease = scratch.lease();
+        if lease.exec_utf16(program, input, start, &mut interrupted)? {
+            return lease.to_match().map(Some);
+        }
+        return Ok(None);
+    }
     execute_units(scratch, program, input, start, interrupted)
 }
 
@@ -198,8 +205,15 @@ pub fn execute_latin1_with_interrupt<F: FnMut() -> bool>(
     program: &CompiledRegExp,
     input: &[u8],
     start: usize,
-    interrupted: F,
+    mut interrupted: F,
 ) -> Result<Option<RegExpMatch>, ExecError> {
+    if program.fast().is_some() {
+        let mut lease = scratch.lease();
+        if lease.exec_latin1(program, input, start, &mut interrupted)? {
+            return lease.to_match().map(Some);
+        }
+        return Ok(None);
+    }
     execute_units(scratch, program, input, start, interrupted)
 }
 
@@ -219,7 +233,7 @@ fn execute_units<T: Copy + Into<u16>, F: FnMut() -> bool>(
 
 // A proved search rejection is control flow, not a guest interruption or an
 // execution error. Keep it private while unwinding any active scratch lease.
-enum ExecutionStop {
+pub(crate) enum ExecutionStop {
     Error(ExecError),
     Rejected,
 }
@@ -236,7 +250,9 @@ impl From<ProgramError> for ExecutionStop {
     }
 }
 
-fn poll_interrupt<F: FnMut() -> bool>(interrupted: &mut F) -> Result<u32, ExecutionStop> {
+pub(crate) fn poll_interrupt<F: FnMut() -> bool>(
+    interrupted: &mut F,
+) -> Result<u32, ExecutionStop> {
     if interrupted() {
         Err(ExecError::Interrupted.into())
     } else {
@@ -316,7 +332,10 @@ fn execute_search<T: Copy + Into<u16>, F: FnMut() -> bool>(
     };
     let mut poller = Poller::new(&mut checkpoint);
     poller.remaining = first_checkpoint;
-    if let Some(literal) = &search.literal {
+    if let crate::compiler::search::FastPlan::Literal(exact) = &search.fast_plan
+        && !exact.ignore_case_ascii
+    {
+        let literal = &*exact.units;
         let last_start = if fixed_start {
             candidate
         } else {
@@ -339,7 +358,10 @@ fn execute_search<T: Copy + Into<u16>, F: FnMut() -> bool>(
     }
     // Unanchored searches retain the eager proof to avoid retrying starts when
     // a required substring is absent. Single-start searches defer it above.
-    if !fixed_start && let Some(required) = &search.required {
+    if !fixed_start
+        && let Some(required) = &search.required
+        && !required.ignore_case_ascii
+    {
         let Some(position) = find_literal(
             input,
             &required.units,
@@ -628,16 +650,16 @@ pub(super) fn validate_program(program: &CompiledRegExp) -> Result<(), ExecError
     Ok(())
 }
 
-struct Poller<'a, F> {
-    remaining: u32,
+pub(crate) struct Poller<'a, F: ?Sized> {
+    pub(crate) remaining: u32,
     checkpoint: &'a mut F,
 }
 
 impl<'a, F> Poller<'a, F>
 where
-    F: FnMut() -> Result<u32, ExecutionStop>,
+    F: ?Sized + FnMut() -> Result<u32, ExecutionStop>,
 {
-    fn new(checkpoint: &'a mut F) -> Self {
+    pub(crate) fn new(checkpoint: &'a mut F) -> Self {
         Self {
             remaining: INTERRUPT_POLL_INTERVAL,
             checkpoint,
@@ -645,16 +667,26 @@ where
     }
 
     #[inline(always)]
-    fn step(&mut self) -> Result<(), ExecutionStop> {
+    pub(crate) fn step(&mut self) -> Result<(), ExecutionStop> {
         self.advance(1)
     }
 
     #[inline(always)]
-    fn advance(&mut self, steps: u32) -> Result<(), ExecutionStop> {
+    pub(crate) fn advance(&mut self, steps: u32) -> Result<(), ExecutionStop> {
         debug_assert!(steps > 0 && steps <= self.remaining);
         self.remaining -= steps;
         if self.remaining == 0 {
             self.refill()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn charge(&mut self, mut steps: usize) -> Result<(), ExecutionStop> {
+        while steps > 0 {
+            let take = steps.min(self.remaining as usize);
+            self.advance(take as u32)?;
+            steps -= take;
         }
         Ok(())
     }
@@ -670,7 +702,7 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RegisterValue {
+pub(crate) enum RegisterValue {
     Unset,
     Counter(u32),
     Position(usize),
@@ -679,32 +711,19 @@ enum RegisterValue {
 #[derive(Clone, Copy, Debug)]
 enum Undo {
     Capture {
-        slot: usize,
+        slot: u16,
+        prev_stamp: u32,
         previous: Option<usize>,
     },
     Register {
-        register: usize,
+        register: u8,
+        prev_stamp: u32,
         previous: RegisterValue,
     },
 }
 
-impl Undo {
-    fn same_location(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Capture { slot: left, .. }, Self::Capture { slot: right, .. }) => left == right,
-            (
-                Self::Register { register: left, .. },
-                Self::Register {
-                    register: right, ..
-                },
-            ) => left == right,
-            _ => false,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
-enum ControlKind {
+pub(crate) enum ControlKind {
     Split {
         pc: usize,
     },
@@ -722,20 +741,49 @@ enum ControlKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ControlFrame {
-    kind: ControlKind,
-    position: usize,
-    undo_len: usize,
+pub(crate) struct ControlFrame {
+    pub(crate) kind: ControlKind,
+    pub(crate) position: usize,
+    pub(crate) undo_len: usize,
+    pub(crate) checkpoint: u32,
 }
 
-#[derive(Default)]
-struct AttemptState {
-    pc: usize,
-    position: usize,
-    captures: Vec<Option<usize>>,
-    registers: Vec<RegisterValue>,
+pub(crate) struct AttemptState {
+    pub(crate) pc: usize,
+    pub(crate) position: usize,
+    pub(crate) current_checkpoint: u32,
+    next_checkpoint: u32,
+    pub(crate) captures_dirty: bool,
+    pub(crate) registers_dirty: bool,
+    pub(crate) captures: Vec<Option<usize>>,
+    pub(crate) registers: Vec<RegisterValue>,
+    /// Per-slot checkpoint stamps: capture slots occupy `0..captures.len()`
+    /// and registers occupy `captures.len()..captures.len() + registers.len()`.
+    /// Zero means never recorded in any active checkpoint; active frames get
+    /// strictly increasing non-zero IDs. Allocated lazily when the first
+    /// control frame is pushed, so non-backtracking matches pay neither
+    /// allocation nor reset cost.
+    stamps: Vec<u32>,
     undo: Vec<Undo>,
-    controls: Vec<ControlFrame>,
+    pub(crate) controls: Vec<ControlFrame>,
+}
+
+impl Default for AttemptState {
+    fn default() -> Self {
+        Self {
+            pc: 0,
+            position: 0,
+            current_checkpoint: 0,
+            next_checkpoint: 1,
+            captures_dirty: false,
+            registers_dirty: false,
+            captures: Vec::new(),
+            registers: Vec::new(),
+            stamps: Vec::new(),
+            undo: Vec::new(),
+            controls: Vec::new(),
+        }
+    }
 }
 
 // Storage-independent policy: one bounded spare, with no borrow held while the
@@ -760,7 +808,279 @@ impl ScratchCache {
         }
     }
 
-    fn take(&self) -> Option<AttemptState> {
+    /// Borrow a reusable execution lease for one or many sequential matches.
+    /// The underlying scratch buffer is taken lazily only if a pattern enters
+    /// the general VM, and returned when the lease drops.
+    #[inline]
+    #[must_use]
+    pub fn lease(&self) -> ScratchLease<'_> {
+        ScratchLease {
+            cache: self,
+            state: None,
+            fast_span: None,
+            matched_captures: 0,
+        }
+    }
+
+    /// Direct exclusive-borrow span search on Latin-1 without `RefCell` or
+    /// `ScratchLease` drop churn. Respects `interrupted` on inputs exceeding
+    /// `INTERRUPT_POLL_INTERVAL` and in the general VM.
+    #[inline]
+    pub fn find_latin1_mut<F: FnMut() -> bool>(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        mut interrupted: F,
+    ) -> Result<Option<Range<usize>>, ExecError> {
+        self.find_latin1_dyn(program, input, start, &mut interrupted)
+    }
+
+    /// Concrete non-generic span search on Latin-1 using an atomic interrupt flag
+    /// (prevents closure monomorphization and keeps caller code compact).
+    #[inline(never)]
+    pub fn find_latin1_atomic(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        interrupt: &core::sync::atomic::AtomicBool,
+    ) -> Result<Option<Range<usize>>, ExecError> {
+        let mut poll = || interrupt.load(core::sync::atomic::Ordering::Relaxed);
+        self.find_latin1_dyn(program, input, start, &mut poll)
+    }
+
+    #[inline(never)]
+    fn find_latin1_dyn(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        interrupted: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Range<usize>>, ExecError> {
+        if start > input.len() {
+            return Err(ExecError::StartOutOfBounds {
+                start,
+                input_len: input.len(),
+            });
+        }
+        let search = program.search();
+        let sticky = program.flags().contains(RegExpFlags::STICKY);
+        let fixed_start = sticky || search.anchored;
+        if search.anchored && start != 0 {
+            return Ok(None);
+        }
+        let rem = input.len() - start;
+        if search.minimum > rem {
+            return Ok(None);
+        }
+        if rem <= INTERRUPT_POLL_INTERVAL as usize {
+            match &search.fast_plan {
+                crate::compiler::search::FastPlan::Literal(lit) => {
+                    return Ok(crate::fast_exec::exec_exact_literal_latin1_unpolled(
+                        lit,
+                        input,
+                        start,
+                        fixed_start,
+                    ));
+                }
+                crate::compiler::search::FastPlan::SingleClassRepeat(rep) => {
+                    return Ok(crate::fast_exec::exec_single_class_repeat_latin1_unpolled(
+                        rep,
+                        &search.first,
+                        search.first_fast,
+                        input,
+                        start,
+                        sticky,
+                    ));
+                }
+                crate::compiler::search::FastPlan::StartOrEndClass {
+                    start_prefix,
+                    end_suffix,
+                } => {
+                    return Ok(crate::fast_exec::exec_start_or_end_class_latin1_unpolled(
+                        start_prefix.as_deref(),
+                        end_suffix,
+                        input,
+                        start,
+                        sticky,
+                    ));
+                }
+                crate::compiler::search::FastPlan::None => {}
+            }
+            if let Some(dfa) = program.dfa() {
+                return Ok(dfa.find_from_unpolled(input, start, fixed_start, search));
+            }
+        }
+        let Some(fast) = program.fast() else {
+            return Ok(
+                execute_latin1_with_interrupt(self, program, input, start, interrupted)?
+                    .and_then(|m| m.capture(0).cloned()),
+            );
+        };
+        let state_slot = self.spare.get_mut();
+        let result = if fast.has_backref {
+            crate::fast_exec::execute_fast_latin1::<false>(
+                state_slot,
+                &ScratchCache::new(),
+                program,
+                fast,
+                input,
+                start,
+                interrupted,
+            )
+        } else {
+            crate::fast_exec::execute_fast_latin1::<true>(
+                state_slot,
+                &ScratchCache::new(),
+                program,
+                fast,
+                input,
+                start,
+                interrupted,
+            )
+        };
+        if let Some(st) = state_slot.as_mut()
+            && !Self::prepare_return(st)
+        {
+            *state_slot = None;
+        }
+        match result {
+            Ok(span) => Ok(span),
+            Err(ExecutionStop::Rejected) => Ok(None),
+            Err(ExecutionStop::Error(e)) => Err(e),
+        }
+    }
+
+    /// Direct exclusive-borrow capturing execution on Latin-1 without `RefCell`
+    /// borrow or `ScratchLease` drop/put_prepared churn.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn exec_latin1_mut<F: FnMut() -> bool>(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        mut interrupted: F,
+    ) -> Result<Option<(Range<usize>, &[Option<usize>])>, ExecError> {
+        self.exec_latin1_dyn(program, input, start, &mut interrupted)
+    }
+
+    /// Concrete non-generic capturing execution on Latin-1 using an atomic
+    /// interrupt flag (prevents caller bloat and hits unpolled `OnePassDfa`
+    /// directly for short inputs).
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    pub fn exec_latin1_atomic(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        interrupt: &core::sync::atomic::AtomicBool,
+    ) -> Result<Option<(Range<usize>, &[Option<usize>])>, ExecError> {
+        let mut poll = || interrupt.load(core::sync::atomic::Ordering::Relaxed);
+        self.exec_latin1_dyn(program, input, start, &mut poll)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn exec_latin1_dyn(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        interrupted: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(Range<usize>, &[Option<usize>])>, ExecError> {
+        if start > input.len() {
+            return Err(ExecError::StartOutOfBounds {
+                start,
+                input_len: input.len(),
+            });
+        }
+        let search = program.search();
+        let sticky = program.flags().contains(RegExpFlags::STICKY);
+        let fixed_start = sticky || search.anchored;
+        if search.anchored && start != 0 {
+            return Ok(None);
+        }
+        let rem = input.len() - start;
+        if search.minimum > rem {
+            return Ok(None);
+        }
+        if rem <= INTERRUPT_POLL_INTERVAL as usize
+            && let Some(onepass) = program.onepass()
+        {
+            let state_slot = self.spare.get_mut();
+            let st = state_slot.get_or_insert_with(AttemptState::default);
+            st.ensure_captures(program.capture_count())?;
+            return match onepass.exec_unpolled(input, start, fixed_start, search, &mut st.captures)
+            {
+                Some(span) => Ok(Some((span, &st.captures))),
+                None => Ok(None),
+            };
+        }
+        let Some(fast) = program.fast() else {
+            return Err(ExecError::InvalidProgram(ProgramError::EmptyProgram));
+        };
+        let state_slot = self.spare.get_mut();
+        let result = if program.capture_count() == 1 && !fast.has_backref {
+            crate::fast_exec::execute_fast_latin1::<true>(
+                state_slot,
+                &ScratchCache::new(),
+                program,
+                fast,
+                input,
+                start,
+                interrupted,
+            )
+        } else {
+            crate::fast_exec::execute_fast_latin1::<false>(
+                state_slot,
+                &ScratchCache::new(),
+                program,
+                fast,
+                input,
+                start,
+                interrupted,
+            )
+        };
+        match result {
+            Ok(Some(span)) => {
+                let raw = state_slot.as_ref().map_or(&[][..], |s| &s.captures);
+                Ok(Some((span, raw)))
+            }
+            Ok(None) | Err(ExecutionStop::Rejected) => {
+                if let Some(st) = state_slot.as_mut()
+                    && !Self::prepare_return(st)
+                {
+                    *state_slot = None;
+                }
+                Ok(None)
+            }
+            Err(ExecutionStop::Error(e)) => {
+                if let Some(st) = state_slot.as_mut()
+                    && !Self::prepare_return(st)
+                {
+                    *state_slot = None;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Trim scratch buffers after reading captures from `exec_latin1_mut` if
+    /// they exceeded `MAX_SCRATCH_BYTES`.
+    #[inline]
+    pub fn trim_if_oversized(&mut self) {
+        let state_slot = self.spare.get_mut();
+        if let Some(st) = state_slot.as_mut()
+            && !Self::prepare_return(st)
+        {
+            *state_slot = None;
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<AttemptState> {
         self.spare.borrow_mut().take()
     }
 
@@ -776,6 +1096,7 @@ impl ScratchCache {
                     .capacity()
                     .saturating_mul(size_of::<RegisterValue>()),
             )
+            .saturating_add(state.stamps.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(state.undo.capacity().saturating_mul(size_of::<Undo>()))
             .saturating_add(
                 state
@@ -786,7 +1107,7 @@ impl ScratchCache {
         if bytes > MAX_SCRATCH_BYTES {
             return false;
         }
-        state.reset(0);
+        state.reset_fast(0);
         true
     }
 
@@ -796,6 +1117,356 @@ impl ScratchCache {
         if spare.is_none() {
             *spare = Some(core::mem::take(state));
         }
+    }
+}
+
+/// Zero-allocation execution lease over a [`ScratchCache`].
+///
+/// Reuses one `AttemptState` across repeated matches (such as global `replace`,
+/// `match`, or `split`) without returning to the cache or allocating a
+/// `Box<[Option<Range<usize>>]>` per match.
+pub struct ScratchLease<'a> {
+    cache: &'a ScratchCache,
+    state: Option<AttemptState>,
+    fast_span: Option<Range<usize>>,
+    matched_captures: usize,
+}
+
+impl Drop for ScratchLease<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut state) = self.state.take()
+            && ScratchCache::prepare_return(&mut state)
+        {
+            self.cache.put_prepared(&mut state);
+        }
+    }
+}
+
+impl ScratchLease<'_> {
+    /// Find only the full-match span on Latin-1 input without allocating
+    /// capture output. Skips capture-slot writes when the program has no
+    /// backreferences.
+    #[inline]
+    pub fn find_latin1<F: FnMut() -> bool>(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        mut interrupted: F,
+    ) -> Result<Option<Range<usize>>, ExecError> {
+        let Some(fast) = program.fast() else {
+            return Ok(execute_latin1_with_interrupt(
+                self.cache,
+                program,
+                input,
+                start,
+                interrupted,
+            )?
+            .and_then(|m| m.capture(0).cloned()));
+        };
+        let cache = self.cache;
+        let result = if fast.has_backref {
+            crate::fast_exec::execute_fast_latin1::<false>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        } else {
+            crate::fast_exec::execute_fast_latin1::<true>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        };
+        match result {
+            Ok(span) => Ok(span),
+            Err(ExecutionStop::Rejected) => Ok(None),
+            Err(ExecutionStop::Error(e)) => Err(e),
+        }
+    }
+
+    /// Fast span search on Latin-1 input, bypassing `Poller` and
+    /// `FastProgram` dispatch for `FastPlan` and `Latin1Dfa` programs on inputs
+    /// within `INTERRUPT_POLL_INTERVAL`, and falling back to polled
+    /// [`Self::find_latin1`] on longer inputs.
+    #[inline]
+    pub fn find_latin1_fast<F: FnMut() -> bool>(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        interrupted: F,
+    ) -> Result<Option<Range<usize>>, ExecError> {
+        if start > input.len() {
+            return Err(ExecError::StartOutOfBounds {
+                start,
+                input_len: input.len(),
+            });
+        }
+        let search = program.search();
+        let sticky = program.flags().contains(RegExpFlags::STICKY);
+        let fixed_start = sticky || search.anchored;
+        if search.anchored && start != 0 {
+            return Ok(None);
+        }
+        let rem = input.len() - start;
+        if search.minimum > rem {
+            return Ok(None);
+        }
+        if rem <= INTERRUPT_POLL_INTERVAL as usize {
+            match &search.fast_plan {
+                crate::compiler::search::FastPlan::Literal(lit) => {
+                    return Ok(crate::fast_exec::exec_exact_literal_latin1_unpolled(
+                        lit,
+                        input,
+                        start,
+                        fixed_start,
+                    ));
+                }
+                crate::compiler::search::FastPlan::SingleClassRepeat(rep) => {
+                    return Ok(crate::fast_exec::exec_single_class_repeat_latin1_unpolled(
+                        rep,
+                        &search.first,
+                        search.first_fast,
+                        input,
+                        start,
+                        sticky,
+                    ));
+                }
+                crate::compiler::search::FastPlan::StartOrEndClass {
+                    start_prefix,
+                    end_suffix,
+                } => {
+                    return Ok(crate::fast_exec::exec_start_or_end_class_latin1_unpolled(
+                        start_prefix.as_deref(),
+                        end_suffix,
+                        input,
+                        start,
+                        sticky,
+                    ));
+                }
+                crate::compiler::search::FastPlan::None => {}
+            }
+            if let Some(dfa) = program.dfa() {
+                return Ok(dfa.find_from_unpolled(input, start, fixed_start, search));
+            }
+        }
+        self.find_latin1(program, input, start, interrupted)
+    }
+
+    /// Find only the full-match span on UTF-16 input without allocating
+    /// capture output.
+    #[inline]
+    pub fn find_utf16<F: FnMut() -> bool>(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u16],
+        start: usize,
+        mut interrupted: F,
+    ) -> Result<Option<Range<usize>>, ExecError> {
+        let Some(fast) = program.fast() else {
+            return Ok(
+                execute_with_interrupt(self.cache, program, input, start, interrupted)?
+                    .and_then(|m| m.capture(0).cloned()),
+            );
+        };
+        let cache = self.cache;
+        let result = if fast.has_backref {
+            crate::fast_exec::execute_fast_utf16::<false>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        } else {
+            crate::fast_exec::execute_fast_utf16::<true>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        };
+        match result {
+            Ok(span) => Ok(span),
+            Err(ExecutionStop::Rejected) => Ok(None),
+            Err(ExecutionStop::Error(e)) => Err(e),
+        }
+    }
+
+    /// Execute on Latin-1 input, storing captures inside this lease (zero heap
+    /// allocation for the match result). Returns `true` on match.
+    #[inline]
+    pub fn exec_latin1<F: FnMut() -> bool>(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u8],
+        start: usize,
+        mut interrupted: F,
+    ) -> Result<bool, ExecError> {
+        self.fast_span = None;
+        self.matched_captures = 0;
+        let Some(fast) = program.fast() else {
+            return Err(ExecError::InvalidProgram(ProgramError::EmptyProgram));
+        };
+        let cache = self.cache;
+        let result = if program.capture_count() == 1 && !fast.has_backref {
+            crate::fast_exec::execute_fast_latin1::<true>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        } else {
+            crate::fast_exec::execute_fast_latin1::<false>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        };
+        match result {
+            Ok(Some(span)) => {
+                self.fast_span = Some(span);
+                self.matched_captures = usize::from(program.capture_count());
+                Ok(true)
+            }
+            Ok(None) | Err(ExecutionStop::Rejected) => Ok(false),
+            Err(ExecutionStop::Error(e)) => Err(e),
+        }
+    }
+
+    /// Execute on UTF-16 input, storing captures inside this lease.
+    #[inline]
+    pub fn exec_utf16<F: FnMut() -> bool>(
+        &mut self,
+        program: &CompiledRegExp,
+        input: &[u16],
+        start: usize,
+        mut interrupted: F,
+    ) -> Result<bool, ExecError> {
+        self.fast_span = None;
+        self.matched_captures = 0;
+        let Some(fast) = program.fast() else {
+            return Err(ExecError::InvalidProgram(ProgramError::EmptyProgram));
+        };
+        let cache = self.cache;
+        let result = if program.capture_count() == 1 && !fast.has_backref {
+            crate::fast_exec::execute_fast_utf16::<true>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        } else {
+            crate::fast_exec::execute_fast_utf16::<false>(
+                &mut self.state,
+                cache,
+                program,
+                fast,
+                input,
+                start,
+                &mut interrupted,
+            )
+        };
+        match result {
+            Ok(Some(span)) => {
+                self.fast_span = Some(span);
+                self.matched_captures = usize::from(program.capture_count());
+                Ok(true)
+            }
+            Ok(None) | Err(ExecutionStop::Rejected) => Ok(false),
+            Err(ExecutionStop::Error(e)) => Err(e),
+        }
+    }
+
+    /// Number of captures from the last successful `exec_*` call (including capture 0).
+    #[inline]
+    #[must_use]
+    pub const fn capture_count(&self) -> usize {
+        self.matched_captures
+    }
+
+    /// Full-match span (capture 0) and raw sub-capture slot pairs (`[s0, e0, s1, e1, ...]`)
+    /// from the last successful `exec_*` call.
+    #[inline]
+    #[must_use]
+    pub fn raw_captures(&self) -> (Option<Range<usize>>, &[Option<usize>]) {
+        let raw = self.state.as_ref().map_or(&[][..], |s| &s.captures);
+        (self.fast_span.clone(), raw)
+    }
+
+    /// Capture range `index` from the last successful `exec_*` call.
+    #[inline]
+    #[must_use]
+    pub fn capture(&self, index: usize) -> Option<Range<usize>> {
+        if index == 0 {
+            return self.fast_span.clone();
+        }
+        if index >= self.matched_captures {
+            return None;
+        }
+        let state = self.state.as_ref()?;
+        let start = state.captures.get(index * 2).copied().flatten()?;
+        let end = state.captures.get(index * 2 + 1).copied().flatten()?;
+        (start <= end).then_some(start..end)
+    }
+
+    /// Materialize the last match as an owned [`RegExpMatch`].
+    pub fn to_match(&self) -> Result<RegExpMatch, ExecError> {
+        let count = self.matched_captures;
+        let mut captures = Vec::new();
+        captures
+            .try_reserve_exact(count)
+            .map_err(|_| ExecError::OutOfMemory)?;
+        captures.push(self.fast_span.clone());
+        if count > 1 {
+            let state = self
+                .state
+                .as_ref()
+                .ok_or(ProgramError::IncompleteCapture { capture: 1 })?;
+            for capture in 1..count {
+                let start = state.captures[capture * 2];
+                let end = state.captures[capture * 2 + 1];
+                let range = match (start, end) {
+                    (None, None) => None,
+                    (Some(s), Some(e)) if s <= e => Some(s..e),
+                    _ => {
+                        return Err(ProgramError::IncompleteCapture {
+                            capture: capture as u8,
+                        }
+                        .into());
+                    }
+                };
+                captures.push(range);
+            }
+        }
+        Ok(RegExpMatch {
+            captures: captures.into_boxed_slice(),
+        })
     }
 }
 
@@ -829,10 +1500,34 @@ impl AttemptState {
     fn reset(&mut self, position: usize) {
         self.pc = 0;
         self.position = position;
+        self.current_checkpoint = 0;
         self.captures.fill(None);
         self.registers.fill(RegisterValue::Unset);
+        self.captures_dirty = false;
+        self.registers_dirty = false;
         self.undo.clear();
         self.controls.clear();
+    }
+
+    #[inline]
+    pub(crate) fn reset_fast(&mut self, position: usize) {
+        self.pc = 0;
+        self.position = position;
+        self.current_checkpoint = 0;
+        if self.captures_dirty {
+            self.captures.fill(None);
+            self.captures_dirty = false;
+        }
+        if self.registers_dirty {
+            self.registers.fill(RegisterValue::Unset);
+            self.registers_dirty = false;
+        }
+        if !self.undo.is_empty() {
+            self.undo.clear();
+        }
+        if !self.controls.is_empty() {
+            self.controls.clear();
+        }
     }
 
     #[cfg(test)]
@@ -842,74 +1537,219 @@ impl AttemptState {
         Ok(state)
     }
 
-    fn prepare(
+    #[cold]
+    #[inline(never)]
+    fn grow_captures(&mut self, capture_slots: usize) -> Result<(), ExecError> {
+        self.captures
+            .try_reserve_exact(capture_slots - self.captures.len())
+            .map_err(|_| ExecError::OutOfMemory)?;
+        self.captures.resize(capture_slots, None);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_registers(&mut self, reg_slots: usize) -> Result<(), ExecError> {
+        self.registers
+            .try_reserve_exact(reg_slots - self.registers.len())
+            .map_err(|_| ExecError::OutOfMemory)?;
+        self.registers.resize(reg_slots, RegisterValue::Unset);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn ensure_captures(&mut self, capture_count: u8) -> Result<(), ExecError> {
+        let capture_slots = usize::from(capture_count) * 2;
+        if self.captures.len() < capture_slots {
+            self.grow_captures(capture_slots)?;
+        }
+        self.captures_dirty = true;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn prepare(
         &mut self,
         capture_count: u8,
         register_count: u8,
         position: usize,
     ) -> Result<(), ExecError> {
         let capture_slots = usize::from(capture_count) * 2;
-        self.captures
-            .try_reserve_exact(capture_slots.saturating_sub(self.captures.len()))
-            .map_err(|_| ExecError::OutOfMemory)?;
-        self.captures.resize(capture_slots, None);
+        if self.captures_dirty {
+            self.captures.fill(None);
+            self.captures_dirty = false;
+        }
+        if self.captures.len() < capture_slots {
+            self.grow_captures(capture_slots)?;
+        } else if self.captures.len() > capture_slots {
+            self.captures.truncate(capture_slots);
+        }
 
-        self.registers
-            .try_reserve_exact(usize::from(register_count).saturating_sub(self.registers.len()))
-            .map_err(|_| ExecError::OutOfMemory)?;
-        self.registers
-            .resize(usize::from(register_count), RegisterValue::Unset);
-        self.reset(position);
+        let reg_slots = usize::from(register_count);
+        if self.registers_dirty {
+            self.registers.fill(RegisterValue::Unset);
+            self.registers_dirty = false;
+        }
+        if self.registers.len() < reg_slots {
+            self.grow_registers(reg_slots)?;
+        } else if self.registers.len() > reg_slots {
+            self.registers.truncate(reg_slots);
+        }
+
+        self.pc = 0;
+        self.position = position;
+        self.current_checkpoint = 0;
+        if !self.undo.is_empty() {
+            self.undo.clear();
+        }
+        if !self.controls.is_empty() {
+            self.controls.clear();
+        }
         Ok(())
     }
 
-    fn push_backtrack(&mut self, pc: usize) -> Result<(), ExecError> {
+    #[cold]
+    #[inline(never)]
+    fn grow_stamps(&mut self, needed: usize) -> Result<(), ExecError> {
+        self.stamps
+            .try_reserve_exact(needed - self.stamps.len())
+            .map_err(|_| ExecError::OutOfMemory)?;
+        self.stamps.resize(needed, 0);
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_stamps(&mut self) -> Result<(), ExecError> {
+        let needed = self.captures.len() + self.registers.len();
+        if self.stamps.len() < needed {
+            self.grow_stamps(needed)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn allocate_checkpoint(&mut self) -> Result<u32, ExecError> {
+        let checkpoint = self.next_checkpoint;
+        if checkpoint == u32::MAX {
+            return self.compact_checkpoints();
+        }
+        self.next_checkpoint = checkpoint + 1;
+        Ok(checkpoint)
+    }
+
+    /// Reassign dense checkpoint IDs `1..=controls.len()` when the 32-bit
+    /// monotonic counter saturates, preserving every undo entry's prior stamp.
+    #[cold]
+    #[inline(never)]
+    fn compact_checkpoints(&mut self) -> Result<u32, ExecError> {
+        let new_id = u32::try_from(self.controls.len() + 1).map_err(|_| ExecError::OutOfMemory)?;
+        let next_checkpoint = new_id.checked_add(1).ok_or(ExecError::OutOfMemory)?;
+        self.stamps.fill(0);
+        let capture_slots = self.captures.len();
+        let frame_count = self.controls.len();
+        for index in 0..frame_count {
+            let checkpoint = (index + 1) as u32;
+            self.controls[index].checkpoint = checkpoint;
+            let start = self.controls[index].undo_len;
+            let end = self
+                .controls
+                .get(index + 1)
+                .map_or(self.undo.len(), |next| next.undo_len);
+            for entry in &mut self.undo[start..end] {
+                let stamp_slot = match *entry {
+                    Undo::Capture { slot, .. } => usize::from(slot),
+                    Undo::Register { register, .. } => capture_slots + usize::from(register),
+                };
+                let previous_stamp = self.stamps[stamp_slot];
+                match entry {
+                    Undo::Capture { prev_stamp, .. } | Undo::Register { prev_stamp, .. } => {
+                        *prev_stamp = previous_stamp;
+                    }
+                }
+                self.stamps[stamp_slot] = checkpoint;
+            }
+        }
+        self.next_checkpoint = next_checkpoint;
+        Ok(new_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_controls(&mut self) -> Result<(), ExecError> {
         self.controls
             .try_reserve(1)
-            .map_err(|_| ExecError::OutOfMemory)?;
+            .map_err(|_| ExecError::OutOfMemory)
+    }
+
+    #[inline(always)]
+    fn push_control(&mut self, kind: ControlKind, position: usize) -> Result<(), ExecError> {
+        if self.current_checkpoint == 0 {
+            self.ensure_stamps()?;
+        }
+        if self.controls.len() == self.controls.capacity() {
+            self.grow_controls()?;
+        }
+        let checkpoint = self.allocate_checkpoint()?;
         self.controls.push(ControlFrame {
-            kind: ControlKind::Split { pc },
-            position: self.position,
+            kind,
+            position,
             undo_len: self.undo.len(),
+            checkpoint,
         });
+        self.current_checkpoint = checkpoint;
         Ok(())
     }
 
-    fn push_repeat(
+    pub(crate) fn push_backtrack(&mut self, pc: usize) -> Result<(), ExecError> {
+        self.push_control(ControlKind::Split { pc }, self.position)
+    }
+
+    pub(crate) fn push_repeat(
         &mut self,
         pc: usize,
         position: usize,
         limit: usize,
         greedy: bool,
     ) -> Result<(), ExecError> {
-        self.controls
-            .try_reserve(1)
-            .map_err(|_| ExecError::OutOfMemory)?;
-        self.controls.push(ControlFrame {
-            kind: ControlKind::Repeat { pc, limit, greedy },
-            position,
-            undo_len: self.undo.len(),
-        });
-        Ok(())
+        self.push_control(ControlKind::Repeat { pc, limit, greedy }, position)
     }
 
-    fn push_lookahead(&mut self, negative: bool, target: usize) -> Result<(), ExecError> {
-        self.controls
-            .try_reserve(1)
-            .map_err(|_| ExecError::OutOfMemory)?;
-        self.controls.push(ControlFrame {
-            kind: ControlKind::LookAhead { negative, target },
-            position: self.position,
-            undo_len: self.undo.len(),
-        });
-        Ok(())
+    pub(crate) fn push_lookahead(
+        &mut self,
+        negative: bool,
+        target: usize,
+    ) -> Result<(), ExecError> {
+        self.push_control(ControlKind::LookAhead { negative, target }, self.position)
     }
 
-    fn rollback_to(&mut self, undo_len: usize) {
+    #[inline]
+    pub(crate) fn sync_current_checkpoint(&mut self) {
+        self.current_checkpoint = self.controls.last().map_or(0, |frame| frame.checkpoint);
+    }
+
+    #[inline]
+    pub(crate) fn rollback_to(&mut self, undo_len: usize) {
+        let capture_slots = self.captures.len();
         while self.undo.len() > undo_len {
             match self.undo.pop().expect("undo length was checked") {
-                Undo::Capture { slot, previous } => self.captures[slot] = previous,
-                Undo::Register { register, previous } => self.registers[register] = previous,
+                Undo::Capture {
+                    slot,
+                    prev_stamp,
+                    previous,
+                } => {
+                    let slot = usize::from(slot);
+                    self.captures[slot] = previous;
+                    self.stamps[slot] = prev_stamp;
+                }
+                Undo::Register {
+                    register,
+                    prev_stamp,
+                    previous,
+                } => {
+                    let register = usize::from(register);
+                    self.registers[register] = previous;
+                    self.stamps[capture_slots + register] = prev_stamp;
+                }
             }
         }
     }
@@ -928,12 +1768,14 @@ impl AttemptState {
     ) -> Result<bool, ExecutionStop> {
         loop {
             let Some(frame) = self.controls.pop() else {
+                self.current_checkpoint = 0;
                 return Ok(false);
             };
             self.rollback_to(frame.undo_len);
             self.position = frame.position;
             match frame.kind {
                 ControlKind::Split { pc } => {
+                    self.sync_current_checkpoint();
                     self.pc = pc;
                     return Ok(true);
                 }
@@ -946,10 +1788,15 @@ impl AttemptState {
                     if self.position > limit {
                         let (_, previous) = read_previous_character(input, self.position, unicode)
                             .expect("repeat endpoint follows a character");
+                        let checkpoint = self.allocate_checkpoint()?;
                         self.controls.push(ControlFrame {
                             position: previous,
+                            checkpoint,
                             ..frame
                         });
+                        self.current_checkpoint = checkpoint;
+                    } else {
+                        self.sync_current_checkpoint();
                     }
                     return Ok(true);
                 }
@@ -968,6 +1815,7 @@ impl AttemptState {
                     self.position = next;
                     self.pc = pc;
                     if limit > 1 {
+                        let checkpoint = self.allocate_checkpoint()?;
                         self.controls.push(ControlFrame {
                             kind: ControlKind::Repeat {
                                 pc,
@@ -979,8 +1827,12 @@ impl AttemptState {
                                 greedy: false,
                             },
                             position: next,
+                            checkpoint,
                             ..frame
                         });
+                        self.current_checkpoint = checkpoint;
+                    } else {
+                        self.sync_current_checkpoint();
                     }
                     return Ok(true);
                 }
@@ -991,6 +1843,7 @@ impl AttemptState {
                     negative: true,
                     target,
                 } => {
+                    self.sync_current_checkpoint();
                     self.pc = target;
                     return Ok(true);
                 }
@@ -998,7 +1851,7 @@ impl AttemptState {
         }
     }
 
-    fn finish_positive_lookahead(&mut self, pc: usize) -> Result<(), ExecError> {
+    pub(crate) fn finish_positive_lookahead(&mut self, pc: usize) -> Result<(), ExecError> {
         let Some(index) = self
             .controls
             .iter()
@@ -1021,33 +1874,48 @@ impl AttemptState {
         self.position = frame.position;
         if let Some(outer) = self.controls.last() {
             // Internal alternatives can record the same location at several
-            // nested checkpoints. QuickJS retains only the first old value
-            // needed by the surviving outer transaction.
-            let outer_checkpoint = outer.undo_len;
+            // nested checkpoints. Retain only the first old value for each
+            // location not already recorded in the surviving outer checkpoint,
+            // and transfer its stamp to that outer checkpoint.
+            let outer_checkpoint = outer.checkpoint;
+            self.current_checkpoint = outer_checkpoint;
+            let capture_slots = self.captures.len();
             let old_len = self.undo.len();
             let mut write = frame.undo_len;
             for read in frame.undo_len..old_len {
                 let entry = self.undo[read];
-                if self.undo[outer_checkpoint..write]
-                    .iter()
-                    .copied()
-                    .any(|existing| existing.same_location(entry))
-                {
-                    continue;
+                let (stamp_slot, prev_stamp) = match entry {
+                    Undo::Capture {
+                        slot, prev_stamp, ..
+                    } => (usize::from(slot), prev_stamp),
+                    Undo::Register {
+                        register,
+                        prev_stamp,
+                        ..
+                    } => (capture_slots + usize::from(register), prev_stamp),
+                };
+                if self.stamps[stamp_slot] != outer_checkpoint {
+                    debug_assert!(self.stamps[stamp_slot] >= frame.checkpoint);
+                    debug_assert!(prev_stamp <= outer_checkpoint);
+                    self.stamps[stamp_slot] = outer_checkpoint;
+                    if prev_stamp != outer_checkpoint {
+                        self.undo[write] = entry;
+                        write += 1;
+                    }
                 }
-                self.undo[write] = entry;
-                write += 1;
             }
             self.undo.truncate(write);
         } else {
             // Captures retain their successful values. With no outer control
-            // state, however, their undo records can no longer be observed.
+            // state, however, their undo records can no longer be observed;
+            // existing stamps remain strictly below `next_checkpoint`.
+            self.current_checkpoint = 0;
             self.undo.truncate(frame.undo_len);
         }
         Ok(())
     }
 
-    fn reject_negative_lookahead(&mut self, pc: usize) -> Result<(), ExecError> {
+    pub(crate) fn reject_negative_lookahead(&mut self, pc: usize) -> Result<(), ExecError> {
         let Some(index) = self
             .controls
             .iter()
@@ -1068,57 +1936,89 @@ impl AttemptState {
 
         self.rollback_to(frame.undo_len);
         self.controls.truncate(index);
+        self.sync_current_checkpoint();
         self.position = frame.position;
         Ok(())
     }
 
-    fn record_capture(&mut self, slot: usize) -> Result<(), ExecError> {
-        let Some(checkpoint) = self.controls.last().map(|state| state.undo_len) else {
-            return Ok(());
-        };
-        if self.undo[checkpoint..]
-            .iter()
-            .any(|entry| matches!(entry, Undo::Capture { slot: found, .. } if *found == slot))
-        {
-            return Ok(());
-        }
-        self.undo
-            .try_reserve(1)
-            .map_err(|_| ExecError::OutOfMemory)?;
-        self.undo.push(Undo::Capture {
-            slot,
-            previous: self.captures[slot],
-        });
-        Ok(())
+    #[cold]
+    #[inline(never)]
+    fn grow_undo(&mut self) -> Result<(), ExecError> {
+        self.undo.try_reserve(1).map_err(|_| ExecError::OutOfMemory)
     }
 
-    fn set_capture(&mut self, slot: usize, value: Option<usize>) -> Result<(), ExecError> {
-        self.record_capture(slot)?;
+    #[inline(always)]
+    pub(crate) fn set_capture(
+        &mut self,
+        slot: usize,
+        value: Option<usize>,
+    ) -> Result<(), ExecError> {
+        let checkpoint = self.current_checkpoint;
+        debug_assert_eq!(
+            checkpoint,
+            self.controls.last().map_or(0, |frame| frame.checkpoint)
+        );
+        if checkpoint != 0 && self.stamps[slot] != checkpoint {
+            let previous = self.captures[slot];
+            if previous == value {
+                return Ok(());
+            }
+            if self.undo.len() == self.undo.capacity() {
+                self.grow_undo()?;
+            }
+            let prev_stamp = self.stamps[slot];
+            self.undo.push(Undo::Capture {
+                slot: slot as u16,
+                prev_stamp,
+                previous,
+            });
+            self.stamps[slot] = checkpoint;
+        }
         self.captures[slot] = value;
         Ok(())
     }
 
-    fn record_register(&mut self, register: usize) -> Result<(), ExecError> {
-        let Some(checkpoint) = self.controls.last().map(|state| state.undo_len) else {
-            return Ok(());
-        };
-        if self.undo[checkpoint..].iter().any(
-            |entry| matches!(entry, Undo::Register { register: found, .. } if *found == register),
-        ) {
-            return Ok(());
-        }
+    #[inline(never)]
+    fn record_register(
+        &mut self,
+        register: usize,
+        stamp_slot: usize,
+        checkpoint: u32,
+    ) -> Result<(), ExecError> {
+        debug_assert!(register <= usize::from(u8::MAX));
         self.undo
             .try_reserve(1)
             .map_err(|_| ExecError::OutOfMemory)?;
+        let prev_stamp = self.stamps[stamp_slot];
         self.undo.push(Undo::Register {
-            register,
+            register: register as u8,
+            prev_stamp,
             previous: self.registers[register],
         });
+        self.stamps[stamp_slot] = checkpoint;
         Ok(())
     }
 
-    fn set_register(&mut self, register: usize, value: RegisterValue) -> Result<(), ExecError> {
-        self.record_register(register)?;
+    #[inline]
+    pub(crate) fn set_register(
+        &mut self,
+        register: usize,
+        value: RegisterValue,
+    ) -> Result<(), ExecError> {
+        let checkpoint = self.current_checkpoint;
+        debug_assert_eq!(
+            checkpoint,
+            self.controls.last().map_or(0, |frame| frame.checkpoint)
+        );
+        if checkpoint != 0 {
+            let stamp_slot = self.captures.len() + register;
+            if self.stamps[stamp_slot] != checkpoint {
+                if self.registers[register] == value {
+                    return Ok(());
+                }
+                self.record_register(register, stamp_slot, checkpoint)?;
+            }
+        }
         self.registers[register] = value;
         Ok(())
     }
@@ -1387,8 +2287,13 @@ where
             }
             Instruction::ResetCaptures { from, to } => {
                 for capture in *from..=*to {
-                    state.set_capture(usize::from(capture) * 2, None)?;
-                    state.set_capture(usize::from(capture) * 2 + 1, None)?;
+                    let start = usize::from(capture) * 2;
+                    if state.captures[start].is_some() {
+                        state.set_capture(start, None)?;
+                    }
+                    if state.captures[start + 1].is_some() {
+                        state.set_capture(start + 1, None)?;
+                    }
                 }
             }
             Instruction::SetRegister { register, value } => {
@@ -1432,7 +2337,11 @@ where
     }
 }
 
-fn normalize_start<T: Copy + Into<u16>>(input: &[T], start: usize, unicode: bool) -> usize {
+pub(crate) fn normalize_start<T: Copy + Into<u16>>(
+    input: &[T],
+    start: usize,
+    unicode: bool,
+) -> usize {
     if unicode
         && start > 0
         && start < input.len()
@@ -1445,11 +2354,15 @@ fn normalize_start<T: Copy + Into<u16>>(input: &[T], start: usize, unicode: bool
     }
 }
 
-fn advance_string_index<T: Copy + Into<u16>>(input: &[T], position: usize, unicode: bool) -> usize {
+pub(crate) fn advance_string_index<T: Copy + Into<u16>>(
+    input: &[T],
+    position: usize,
+    unicode: bool,
+) -> usize {
     read_character(input, position, unicode).map_or(input.len(), |(_, next)| next)
 }
 
-fn read_character<T: Copy + Into<u16>>(
+pub(crate) fn read_character<T: Copy + Into<u16>>(
     input: &[T],
     position: usize,
     unicode: bool,
@@ -1467,7 +2380,7 @@ fn read_character<T: Copy + Into<u16>>(
     Some((u32::from(first), position + 1))
 }
 
-fn match_back_reference<T: Copy + Into<u16>>(
+pub(crate) fn match_back_reference<T: Copy + Into<u16>>(
     input: &[T],
     capture_start: usize,
     capture_end: usize,
@@ -1495,7 +2408,7 @@ fn match_back_reference<T: Copy + Into<u16>>(
     Some(input_position)
 }
 
-fn match_backward_back_reference<T: Copy + Into<u16>>(
+pub(crate) fn match_backward_back_reference<T: Copy + Into<u16>>(
     input: &[T],
     capture_start: usize,
     capture_end: usize,
@@ -1523,7 +2436,7 @@ fn match_backward_back_reference<T: Copy + Into<u16>>(
     (capture_position == capture_start).then_some(input_position)
 }
 
-fn previous_character<T: Copy + Into<u16>>(
+pub(crate) fn previous_character<T: Copy + Into<u16>>(
     input: &[T],
     position: usize,
     unicode: bool,
@@ -1531,7 +2444,7 @@ fn previous_character<T: Copy + Into<u16>>(
     read_previous_character(input, position, unicode).map(|(character, _)| character)
 }
 
-fn read_previous_character<T: Copy + Into<u16>>(
+pub(crate) fn read_previous_character<T: Copy + Into<u16>>(
     input: &[T],
     position: usize,
     unicode: bool,
@@ -1569,11 +2482,11 @@ const fn is_low_surrogate(unit: u16) -> bool {
     unit >= 0xdc00 && unit <= 0xdfff
 }
 
-const fn is_line_terminator(character: u32) -> bool {
+pub(crate) const fn is_line_terminator(character: u32) -> bool {
     matches!(character, 0x000a | 0x000d | 0x2028 | 0x2029)
 }
 
-const fn is_space(character: u32) -> bool {
+pub(crate) const fn is_space(character: u32) -> bool {
     matches!(
         character,
         0x0009..=0x000d
@@ -1590,7 +2503,7 @@ const fn is_space(character: u32) -> bool {
     )
 }
 
-fn is_word(character: u32, ignore_case: bool) -> bool {
+pub(crate) fn is_word(character: u32, ignore_case: bool) -> bool {
     character == u32::from(b'_')
         || character >= u32::from(b'0') && character <= u32::from(b'9')
         || character >= u32::from(b'A') && character <= u32::from(b'Z')
@@ -1598,7 +2511,7 @@ fn is_word(character: u32, ignore_case: bool) -> bool {
         || ignore_case && matches!(character, 0x017f | 0x212a)
 }
 
-fn range_contains(ranges: &[CharacterRange], character: u32) -> bool {
+pub(crate) fn range_contains(ranges: &[CharacterRange], character: u32) -> bool {
     let candidate = ranges.partition_point(|range| range.start <= character);
     candidate
         .checked_sub(1)
@@ -2045,13 +2958,11 @@ mod tests {
         let mut inner = cache.take().unwrap_or_default();
         inner.prepare(1, 1, 0).unwrap();
         inner.push_backtrack(0).unwrap();
-        inner.undo.push(Undo::Capture {
-            slot: 0,
-            previous: None,
-        });
+        inner.set_capture(0, Some(1)).unwrap();
         let buffers = (
             inner.captures.as_ptr(),
             inner.registers.as_ptr(),
+            inner.stamps.as_ptr(),
             inner.undo.as_ptr(),
             inner.controls.as_ptr(),
         );
@@ -2065,6 +2976,7 @@ mod tests {
             (
                 reused.captures.as_ptr(),
                 reused.registers.as_ptr(),
+                reused.stamps.as_ptr(),
                 reused.undo.as_ptr(),
                 reused.controls.as_ptr(),
             ),
@@ -3385,6 +4297,614 @@ mod tests {
                 execute(&ScratchCache::new(), &compile(r"[^\W]", "i"), &input, 0).unwrap(),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn nested_quantifier_backtracking_restores_every_capture_group() {
+        let cache = ScratchCache::new();
+        for (pattern, input, expected) in [
+            (
+                r"^((a)(b)?|(a)(b)(c))+c$",
+                "ababcc",
+                vec![
+                    Some(0..6),
+                    Some(2..5),
+                    None,
+                    None,
+                    Some(2..3),
+                    Some(3..4),
+                    Some(4..5),
+                ],
+            ),
+            (
+                r"^((a)(b)?|(a)(b)(c))+c$",
+                "ababc",
+                vec![
+                    Some(0..5),
+                    Some(2..4),
+                    Some(2..3),
+                    Some(3..4),
+                    None,
+                    None,
+                    None,
+                ],
+            ),
+            (
+                r"^((a+)(b+)?)+ab$",
+                "aabaaab",
+                vec![Some(0..7), Some(3..5), Some(3..5), None],
+            ),
+            (
+                r"^(?:(a)|(b)|(c)|(d)){2,5}?(a)(b)$",
+                "abcdab",
+                vec![
+                    Some(0..6),
+                    None,
+                    None,
+                    None,
+                    Some(3..4),
+                    Some(4..5),
+                    Some(5..6),
+                ],
+            ),
+            (
+                r"^((a){1,3}(b){0,2}){2}ab$",
+                "aaabbab",
+                vec![Some(0..7), Some(2..5), Some(2..3), Some(4..5)],
+            ),
+            (
+                r"^((a)|(b)){3,4}(c)$",
+                "ababc",
+                vec![Some(0..5), Some(3..4), None, Some(3..4), Some(4..5)],
+            ),
+            (
+                r"^((a)|(b)){3,4}(c)$",
+                "abac",
+                vec![Some(0..4), Some(2..3), Some(2..3), None, Some(3..4)],
+            ),
+        ] {
+            let compiled = compile(pattern, "");
+            let result = execute(&cache, &compiled, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.captures(),
+                expected.as_slice(),
+                "{pattern} on {input}"
+            );
+        }
+
+        // Many capture groups inside a quantified alternation with backtracking
+        // and scratch reuse across changing group counts.
+        let mut many_pattern = alloc::string::String::from("^(?:");
+        for i in 0..48 {
+            if i > 0 {
+                many_pattern.push('|');
+            }
+            many_pattern.push_str("(a)");
+        }
+        many_pattern.push_str("|(ab))+b$");
+        let many = compile(&many_pattern, "");
+        let result = execute(&cache, &many, &units("ababb"), 0).unwrap().unwrap();
+        let mut expected = vec![None; 50];
+        expected[0] = Some(0..5);
+        expected[49] = Some(2..4);
+        assert_eq!(result.captures(), expected.as_slice());
+
+        // Reuse the larger cached scratch for a smaller pattern and back again.
+        let small = compile(r"^(a|ab)+b$", "");
+        let result = execute(&cache, &small, &units("ababb"), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.captures(), &[Some(0..5), Some(2..4)]);
+        let result = execute(&cache, &many, &units("aab"), 0).unwrap().unwrap();
+        let mut expected_small = vec![None; 50];
+        expected_small[0] = Some(0..3);
+        expected_small[1] = Some(1..2);
+        assert_eq!(result.captures(), expected_small.as_slice());
+    }
+
+    #[test]
+    fn lookaround_merge_and_rollback_preserve_every_capture_group() {
+        let cache = ScratchCache::new();
+        for (pattern, flags, input, expected) in [
+            // Positive lookahead succeeds with inner split, merges into outer
+            // split, then outer branch fails and must roll back merged captures.
+            (
+                r"^(?:(?=(a|ab)(c|cd))x|ab(c)d)$",
+                "u",
+                "abcd",
+                vec![Some(0..4), None, None, Some(2..3)],
+            ),
+            // Nested positive lookaheads inside a failing outer branch roll back
+            // every inner capture cleanly.
+            (
+                r"^(?:(?=(a)(?=(b|bc)(d))bc)x|ab(c)d)$",
+                "u",
+                "abcd",
+                vec![Some(0..4), None, None, None, Some(2..3)],
+            ),
+            // Nested positive lookaheads that succeed retain every capture from
+            // both outer and inner assertions.
+            (
+                r"^(?=(a)(?=(b|bc)(d))bcd)abcd$",
+                "u",
+                "abcd",
+                vec![Some(0..4), Some(0..1), Some(1..3), Some(3..4)],
+            ),
+            // Top-level positive lookahead (no outer control frame) followed by
+            // backtracking that modifies and rolls back subsequent captures.
+            (
+                r"^(?=(a|ab))\1(?:(c)x|(c)d)$",
+                "u",
+                "acd",
+                vec![Some(0..3), Some(0..1), None, Some(1..2)],
+            ),
+            // Quantified positive lookahead rewriting captures across iterations
+            // and rolling back when the final suffix forces an alternate branch.
+            (
+                r"^(?:(?=(ab|a))\1|a)+b$",
+                "u",
+                "aabb",
+                vec![Some(0..4), Some(1..3)],
+            ),
+            (
+                r"^(?:(?=(ab|a))\1|a)+b$",
+                "u",
+                "aab",
+                vec![Some(0..3), None],
+            ),
+            // Negative lookahead inside outer split discards its inner captures
+            // whether it rejects or succeeds.
+            (
+                r"^(?:(?!(a)(b)c)(a)b|(a)(b)c)$",
+                "u",
+                "abc",
+                vec![Some(0..3), None, None, None, Some(0..1), Some(1..2)],
+            ),
+            // Positive lookbehind merged into outer split, then rolled back on
+            // outer failure.
+            (
+                r"^ab(?:(?<=(a)(b))x|(c))$",
+                "u",
+                "abc",
+                vec![Some(0..3), None, None, Some(2..3)],
+            ),
+        ] {
+            let compiled = compile(pattern, flags);
+            let result = execute(&cache, &compiled, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.captures(),
+                expected.as_slice(),
+                "{pattern} on {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeat_checkpoint_reuse_and_branch_rollback_restore_every_capture() {
+        let cache = ScratchCache::new();
+        for (pattern, input, expected) in [
+            // Greedy ClassRepeat pops and re-pushes at the same control depth
+            // repeatedly; captures after it must roll back on every retry.
+            (
+                r"^([ab]+)(b)(a)?b$",
+                "ababab",
+                vec![Some(0..6), Some(0..3), Some(3..4), Some(4..5)],
+            ),
+            (
+                r"^([ab]+)(b)(a)?b$",
+                "abaabb",
+                vec![Some(0..6), Some(0..4), Some(4..5), None],
+            ),
+            (
+                r"^([ab]+)(?:(b)(c)x|(b)(a))b$",
+                "ababab",
+                vec![Some(0..6), Some(0..3), None, None, Some(3..4), Some(4..5)],
+            ),
+            // Lazy ClassRepeat pops and re-pushes at the same control depth
+            // while expanding forward.
+            (
+                r"^([ab]+?)(?:(b)(c)x|(b)(a))b$",
+                "aaabab",
+                vec![Some(0..6), Some(0..3), None, None, Some(3..4), Some(4..5)],
+            ),
+            (
+                r"^(?:([ab]+)(b)x|([ab]+)(a))$",
+                "ababa",
+                vec![Some(0..5), None, None, Some(0..4), Some(4..5)],
+            ),
+        ] {
+            let compiled = compile(pattern, "");
+            let unoptimized = crate::compiler::compile_unoptimized(&units(pattern), &[]);
+            let result = execute(&cache, &compiled, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            let reference = execute(&ScratchCache::new(), &unoptimized, &units(input), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.captures(),
+                expected.as_slice(),
+                "{pattern} on {input}"
+            );
+            assert_eq!(result, reference, "{pattern} on {input}");
+        }
+    }
+
+    #[test]
+    fn undo_stamps_deduplicate_merge_and_compact_on_checkpoint_wraparound() {
+        // 1. Multi-level positive lookahead merge into an outer frame that
+        // already recorded some of the same slots, above a grandparent frame.
+        let mut state = AttemptState::new(3, 2, 0).unwrap();
+        // Grandparent G: records capture slot 0 (None -> Some(10))
+        state.push_backtrack(10).unwrap();
+        let grandparent_id = state.controls.last().unwrap().checkpoint;
+        state.set_capture(0, Some(10)).unwrap();
+        assert_eq!(state.undo.len(), 1);
+
+        // Parent A: records slot 2 (None -> Some(20)) and register 0 (Unset -> Counter(1))
+        state.push_backtrack(20).unwrap();
+        let parent_id = state.controls.last().unwrap().checkpoint;
+        state.set_capture(2, Some(20)).unwrap();
+        state.set_capture(2, Some(21)).unwrap(); // same checkpoint: must not push
+        state.set_register(0, RegisterValue::Counter(1)).unwrap();
+        state.set_register(0, RegisterValue::Counter(2)).unwrap(); // same checkpoint: must not push
+        assert_eq!(state.undo.len(), 3);
+
+        // LookAhead L above A (target = 51 -> end pc = 50):
+        // Modifies slot 0 (in G, not A), slot 2 (already in A), slot 4 (fresh),
+        // register 0 (already in A), register 1 (fresh).
+        state.push_lookahead(false, 51).unwrap();
+        state.set_capture(0, Some(30)).unwrap();
+        state.set_capture(2, Some(32)).unwrap();
+        state.set_capture(4, Some(34)).unwrap();
+        state.set_register(0, RegisterValue::Counter(3)).unwrap();
+        state.set_register(1, RegisterValue::Position(99)).unwrap();
+
+        // Nested Split S inside L modifies the same slots again.
+        state.push_backtrack(40).unwrap();
+        state.set_capture(0, Some(40)).unwrap();
+        state.set_capture(2, Some(42)).unwrap();
+        state.set_capture(4, Some(44)).unwrap();
+        state.set_register(0, RegisterValue::Counter(4)).unwrap();
+        state.set_register(1, RegisterValue::Position(100)).unwrap();
+
+        // Merge L (and inner S) into A.
+        state.finish_positive_lookahead(50).unwrap();
+        assert_eq!(state.controls.len(), 2);
+        // A already had slot 2 & reg 0; merge adds only slot 0, slot 4, reg 1 (total 1 + 2 + 3 = 6).
+        assert_eq!(state.undo.len(), 6);
+        assert_eq!(state.stamps[0], parent_id);
+        assert_eq!(state.stamps[2], parent_id);
+        assert_eq!(state.stamps[4], parent_id);
+        assert_eq!(state.stamps[state.captures.len()], parent_id);
+        assert_eq!(state.stamps[state.captures.len() + 1], parent_id);
+
+        // Subsequent writes under A must deduplicate in O(1) without growing undo.
+        state.set_capture(0, Some(50)).unwrap();
+        state.set_capture(2, Some(52)).unwrap();
+        state.set_capture(4, Some(54)).unwrap();
+        state.set_register(0, RegisterValue::Counter(5)).unwrap();
+        state.set_register(1, RegisterValue::Position(101)).unwrap();
+        assert_eq!(state.undo.len(), 6);
+
+        // Roll back A: slot 0 reverts to G's Some(10) and stamp reverts to grandparent_id;
+        // slot 2, slot 4, reg 0, reg 1 revert to None / Unset.
+        let parent_frame = state.controls.pop().unwrap();
+        state.rollback_to(parent_frame.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], Some(10));
+        assert_eq!(state.captures[2], None);
+        assert_eq!(state.captures[4], None);
+        assert_eq!(state.registers[0], RegisterValue::Unset);
+        assert_eq!(state.registers[1], RegisterValue::Unset);
+        assert_eq!(state.stamps[0], grandparent_id);
+        // Writing slot 0 again under G must still deduplicate.
+        state.set_capture(0, Some(60)).unwrap();
+        assert_eq!(state.undo.len(), 1);
+        // Roll back G: slot 0 reverts to None.
+        let grandparent_frame = state.controls.pop().unwrap();
+        state.rollback_to(grandparent_frame.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], None);
+        assert!(state.undo.is_empty());
+
+        // 2. Checkpoint counter wraparound compacts active frames and stamps.
+        state.next_checkpoint = u32::MAX - 1;
+        state.push_backtrack(1).unwrap();
+        assert_eq!(state.controls[0].checkpoint, u32::MAX - 1);
+        state.set_capture(0, Some(1)).unwrap();
+        state.set_register(0, RegisterValue::Counter(7)).unwrap();
+        // Next push hits u32::MAX and triggers compact_checkpoints().
+        state.push_backtrack(2).unwrap();
+        assert_eq!(state.controls[0].checkpoint, 1);
+        assert_eq!(state.controls[1].checkpoint, 2);
+        assert_eq!(state.next_checkpoint, 3);
+        state.set_capture(0, Some(2)).unwrap();
+        state.set_capture(0, Some(3)).unwrap(); // deduplicates under compacted id 2
+        assert_eq!(state.undo.len(), 3);
+        let f2 = state.controls.pop().unwrap();
+        state.rollback_to(f2.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], Some(1));
+        assert_eq!(state.stamps[0], 1);
+        state.set_capture(0, Some(4)).unwrap(); // deduplicates under compacted id 1
+        assert_eq!(state.undo.len(), 2);
+        let f1 = state.controls.pop().unwrap();
+        state.rollback_to(f1.undo_len);
+        state.sync_current_checkpoint();
+        assert_eq!(state.captures[0], None);
+        assert_eq!(state.registers[0], RegisterValue::Unset);
+
+        // Wraparound with empty control stack resets cleanly.
+        state.next_checkpoint = u32::MAX;
+        state.push_backtrack(3).unwrap();
+        assert_eq!(state.controls[0].checkpoint, 1);
+        assert_eq!(state.next_checkpoint, 2);
+    }
+
+    #[test]
+    fn non_backtracking_matches_do_not_allocate_undo_stamps() {
+        let cache = ScratchCache::new();
+        let mut pattern = alloc::string::String::new();
+        for i in 0..32 {
+            pattern.push_str(&format!("(?<g{i}>a)"));
+        }
+        let compiled = compile(&pattern, "d");
+        let input = units(&"a".repeat(32));
+        let result = execute(&cache, &compiled, &input, 0).unwrap().unwrap();
+        assert_eq!(result.captures().len(), 33);
+        assert_eq!(result.capture(0), Some(&(0..32)));
+        assert_eq!(result.capture(32), Some(&(31..32)));
+
+        let spare = cache.spare.borrow();
+        let state = spare.as_ref().unwrap();
+        assert_eq!(state.stamps.capacity(), 0);
+        assert_eq!(state.undo.capacity(), 0);
+        assert_eq!(state.controls.capacity(), 0);
+        assert!(size_of::<Undo>() <= size_of::<Option<usize>>() + 8);
+    }
+
+    #[test]
+    fn fast_program_and_plans_match_unoptimized_across_general_patterns() {
+        let cache = ScratchCache::new();
+        let cases: &[(&str, &str, &[&str])] = &[
+            // Literal & case-insensitive literals (including Kelvin/long-s in /iu)
+            ("hello", "", &["", "hel", "hello", "xxhelloyy", "HELLO"]),
+            (
+                "sk",
+                "i",
+                &["sk", "SK", "Sk", "xxsKyy", "\u{017F}k", "s\u{212A}"],
+            ),
+            (
+                "sk",
+                "iu",
+                &["sk", "SK", "\u{017F}k", "s\u{212A}", "\u{017F}\u{212A}"],
+            ),
+            // StartOrEndClass (^\s+|\s+$ and multiline)
+            (
+                r"^\s+|\s+$",
+                "",
+                &["", "   ", "  abc  ", "abc", "\t\nabc\r\n", "  a\nb  "],
+            ),
+            (r"^\s+|\s+$", "m", &["", "a\n  b  \nc", "  x", "x  "]),
+            // SingleClassRepeat & auto-possessified single-char repeats
+            (r"[a-z]+", "", &["", "123", "123abc456", "a", "Zabc"]),
+            (r"\d+", "", &["", "abc", "a123b45", "9"]),
+            (
+                r"[a-z]+:[0-9]+",
+                "",
+                &["abc:123", "abc:", "a1:2", "foo:42bar"],
+            ),
+            (r"[a-z]+$", "", &["abc", "123abc", "abc1", "a\nb"]),
+            (r"[a-z]+a", "", &["aaaa", "baaa", "bbb", "za"]),
+            // Greedy optional groups with and without captures (OP_JUMP_IF_NOT_BYTE/BITMAP)
+            (
+                r"(https?://)?([a-z0-9.-]+)(:[0-9]+)?(/[^\s]*)?",
+                "i",
+                &[
+                    "http://example.com:8080/a/b",
+                    "example.com/path",
+                    "HTTPS://sub.host.io",
+                    "://bad",
+                    "",
+                ],
+            ),
+            (
+                r"(a)?(b)?(c)?d",
+                "",
+                &["d", "ad", "bd", "cd", "abd", "abcd", "xyz"],
+            ),
+            (r"(a+)?\1b", "", &["b", "aab", "aaab", "ab"]),
+            // 3+ branch alternations (OP_BYTE_DISPATCH left-to-right priority)
+            (
+                r"alpha|apple|beta|gamma|delta|epsilon",
+                "",
+                &["xxalphayy", "xxappleyy", "delta", "epsilons", "zzz", "alph"],
+            ),
+            (
+                r"ab|a|ac|b|c",
+                "",
+                &["ab", "ac", "a", "b", "c", "d", "xab", "xac"],
+            ),
+            (
+                r"foo|bar|baz|qux|quux",
+                "i",
+                &["FOO", "BaZ", "QUUX", "nope", "xxBARyy"],
+            ),
+            // Required literal & end-anchored max length
+            (
+                r"[a-z]{1,4}NEEDLE[0-9]{1,3}",
+                "",
+                &[
+                    "zzzzzzzzzzzzzzzzzzzzabNEEDLE99",
+                    "NEEDLE1",
+                    "aaaaaaaaaNEEDLE",
+                    "aNEEDLE123",
+                ],
+            ),
+            (
+                r"[a-z]{2,4}END$",
+                "",
+                &["abEND", "abcdefghijEND", "aEND", "abENDx"],
+            ),
+            // Lookarounds, backreferences, empty matches, Unicode astral
+            (
+                r"(?<=\b[a-z]{2})\d+(?!\d)",
+                "",
+                &["ab123", "abc123", "ab12a", "123"],
+            ),
+            (r"([a-z])=\1", "i", &["a=a", "a=A", "a=b", "Z=z"]),
+            (r"\p{Emoji}+", "u", &["hello", "hi 😀🚀!", "🚀"]),
+            // FollowStop lazy & greedy skipping (single-line, dotAll, multiline $)
+            (
+                r"<[^>]*?>",
+                "",
+                &[
+                    "plain",
+                    "<a><b>",
+                    "before <tag attr='1'> after",
+                    "<unclosed",
+                ],
+            ),
+            (
+                r"<!--[\s\S]*?-->",
+                "",
+                &[
+                    "no comment",
+                    "a <!-- one --> b <!-- two -->",
+                    "<!-- unclosed --",
+                    "<!---->",
+                ],
+            ),
+            (
+                r".*?foo",
+                "",
+                &["foofoo", "abc\ndef_foo", "zzzzzzzzzzzzzzzzfoo", "nope"],
+            ),
+            (r".*?$", "m", &["", "abc", "abc\ndef", "\n", "a\r\nb"]),
+            (
+                r".*foo",
+                "",
+                &["foo", "xxxfooyyyfoo", "abc\ndef_foo", "nope"],
+            ),
+            // 2-branch disjoint & overlapping alternations
+            (
+                r"foo|bar",
+                "",
+                &["", "foo", "bar", "xxfooyy", "xxbaryy", "baz"],
+            ),
+            (r"ab|ac", "", &["ab", "ac", "ad", "xxabyy", "xxacyy"]),
+            (r"(foo)|(bar)", "i", &["FOO", "BaR", "xxfooyy", "none"]),
+            // Disjoint optional & unbounded repetitions
+            (
+                r"(?:[0-9]+)?[a-z]+",
+                "",
+                &["abc", "123abc", "123", "123!abc"],
+            ),
+            (
+                r"(?:[a-z]+)*[0-9]+",
+                "",
+                &["123", "abc123", "abc", "123abc456"],
+            ),
+            // SPAN_ONLY FastPlan with captures (exec vs find equivalence)
+            (r"(abc)", "", &["abc", "xxabcyy", "ab", ""]),
+            (r"(abc)|(def)", "", &["abc", "def", "xxdefyy", "ab"]),
+            (
+                r"(?:([a-z]+)|([0-9]+))",
+                "",
+                &["hello", "12345", "___hi___", "___99___"],
+            ),
+            // Latin-1 case-insensitive canonicalization across 0x80..0xFF
+            (r"[à-ö]+", "i", &["ÀÁÂ", "àáâ", "Ö", "×", "abcÀödef"]),
+            // LeftmostFirst DFA edge cases (ordered priority, anchors, lazy, empty, URI)
+            (r"a|ab", "", &["a", "ab", "ba", "bab", "c"]),
+            (r"ab|a", "", &["a", "ab", "ac", "ba", "bab", "c"]),
+            (
+                r"(?:ab|a)(?:b|c)",
+                "",
+                &["ab", "ac", "abb", "abc", "xabcy", "a"],
+            ),
+            (r"(?:a|b)*?a", "", &["a", "ba", "bbba", "bbb", "aab"]),
+            (r"a*$", "", &["", "a", "aaa", "bbb", "bba", "bab"]),
+            (r"(a|ab)$", "", &["a", "ab", "xab", "xa", "abc"]),
+            (
+                r"qqqq|qqq|qq|q|ZZZZ|ZZZ|ZZ|Z|llll|ll|l|uu|u|UU|U",
+                "g",
+                &["abc", "qqqqq", "xxZZZyy", "xllluu", "U"],
+            ),
+            (
+                r"(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?",
+                "",
+                &[
+                    "",
+                    "http://example.com:8080/path/to/page?a=1&b=2#frag",
+                    "/relative/path?query=1",
+                    "https://host/only#hash",
+                    "plain-text-no-scheme",
+                ],
+            ),
+        ];
+
+        for &(pattern, flags, inputs) in cases {
+            let opt = compile(pattern, flags);
+            let unopt = crate::compiler::compile_unoptimized(&units(pattern), &units(flags));
+            for &text in inputs {
+                let u16_input = units(text);
+                let is_latin1 = u16_input.iter().all(|&u| u <= 0xFF);
+                let latin1_input: Vec<u8> = if is_latin1 {
+                    u16_input.iter().map(|&u| u as u8).collect()
+                } else {
+                    Vec::new()
+                };
+                for start in 0..=u16_input.len() {
+                    let expected = execute(&cache, &unopt, &u16_input, start).unwrap();
+                    let got_u16 = execute(&cache, &opt, &u16_input, start).unwrap();
+                    assert_eq!(
+                        got_u16, expected,
+                        "UTF-16 exec mismatch for /{pattern}/{flags} on {text:?}@{start}"
+                    );
+                    let mut lease = cache.lease();
+                    let got_span_u16 = lease.find_utf16(&opt, &u16_input, start, || false).unwrap();
+                    let expected_span = expected.as_ref().and_then(|m| m.capture(0).cloned());
+                    assert_eq!(
+                        got_span_u16, expected_span,
+                        "UTF-16 find mismatch for /{pattern}/{flags} on {text:?}@{start}"
+                    );
+                    if is_latin1 {
+                        let got_span_l1 = lease
+                            .find_latin1(&opt, &latin1_input, start, || false)
+                            .unwrap();
+                        assert_eq!(
+                            got_span_l1, expected_span,
+                            "Latin-1 find mismatch for /{pattern}/{flags} on {text:?}@{start}"
+                        );
+                        let got_fast_l1 = lease
+                            .find_latin1_fast(&opt, &latin1_input, start, || false)
+                            .unwrap();
+                        assert_eq!(
+                            got_fast_l1, expected_span,
+                            "Latin-1 find_fast mismatch for /{pattern}/{flags} on {text:?}@{start}"
+                        );
+                        let matched_l1 = lease
+                            .exec_latin1(&opt, &latin1_input, start, || false)
+                            .unwrap();
+                        let got_l1 = if matched_l1 {
+                            Some(lease.to_match().unwrap())
+                        } else {
+                            None
+                        };
+                        assert_eq!(
+                            got_l1, expected,
+                            "Latin-1 exec mismatch for /{pattern}/{flags} on {text:?}@{start}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

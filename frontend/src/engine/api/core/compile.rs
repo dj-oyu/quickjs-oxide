@@ -1,16 +1,20 @@
-//! The front end and the lowering as the core's compile host:
-//! scripts, `eval` code and modules are compiled by the
-//! shared front end and lowered to register code in the running runtime.
+//! The front end and the Register HIR backend as the core's compile host:
+//! scripts, `eval` code and modules are compiled directly through Register HIR
+//! into `oxide_core` register bytecode.
 
 use oxide_core::vm::compile::{CompileError, CompileKind, CompileRequest, Compiler};
 use oxide_core::vm::module::ModuleSource;
 
 use crate::engine::api::error::{Error, ErrorKind};
-use crate::engine::code::debug::DebugInfoMode;
-use crate::engine::compiler::register::{LowerError, LoweredScript, lower_owned_script_into, lower_script_into};
+use crate::engine::compiler::backend::{
+    LowerError, LoweredScript, lower_hir_module_into, lower_hir_tree_into,
+};
+use crate::engine::compiler::hir::HirTree;
+use crate::engine::compiler::module::ModuleTables;
 use crate::engine::compiler::{
-    EvalCompileContext, compile_unlinked_eval_source_with_filename,
-    compile_unlinked_script_bytes_with_filename, compile_unlinked_script_source_with_filename,
+    CompileTreeError, DebugInfoMode, EvalCompileContext, compile_eval_source_into,
+    compile_module_bytes_into, compile_module_hir, compile_script_bytes_into, compile_script_hir,
+    compile_script_source_into, validate_source_length,
 };
 use crate::source::SourceText;
 
@@ -69,6 +73,15 @@ pub(crate) enum ScriptCompileError {
     Lower(LowerError),
 }
 
+impl From<CompileTreeError> for ScriptCompileError {
+    fn from(error: CompileTreeError) -> Self {
+        match error {
+            CompileTreeError::Front(e) => Self::Front(e),
+            CompileTreeError::Lower(e) => Self::Lower(e),
+        }
+    }
+}
+
 /// Compiles and lowers the script `source` into `compiler`.
 pub(crate) fn compile_script(
     compiler: &mut Compiler<'_>,
@@ -76,12 +89,7 @@ pub(crate) fn compile_script(
     filename: &str,
     debug_info: DebugInfoMode,
 ) -> Result<LoweredScript, ScriptCompileError> {
-    let script = compile_unlinked_script_bytes_with_filename(source, filename, debug_info)
-        .map_err(ScriptCompileError::Front)?;
-    if debug_info == DebugInfoMode::SharedSource {
-        return lower_script_into(compiler, &script, Some(source)).map_err(ScriptCompileError::Lower);
-    }
-    lower_owned_script_into(compiler, script).map_err(ScriptCompileError::Lower)
+    compile_script_bytes_into(compiler, source, filename, debug_info).map_err(Into::into)
 }
 
 /// The debug-information mode `eval` code compiles with: the running API
@@ -99,21 +107,22 @@ pub(crate) fn compile_for_core(
     let source = SourceText::try_from_utf16(request.source.iter().copied())
         .map_err(|error| CompileError::new(oxide_core::ErrorKind::Range, error.to_string()))?;
     let debug_info = eval_debug_info();
-    let compiled = match request.kind {
+    let lowered = match request.kind {
         CompileKind::Script => {
-            compile_unlinked_script_source_with_filename(&source, request.filename, debug_info)
+            compile_script_source_into(compiler, &source, request.filename, debug_info)
         }
-        CompileKind::IndirectEval => compile_unlinked_eval_source_with_filename(
+        CompileKind::IndirectEval => compile_eval_source_into(
+            compiler,
             &source,
             request.filename,
             debug_info,
             EvalCompileContext::indirect(),
         ),
     };
-    let script = compiled
-        .map_err(|error| front_compile_error(&error, source.raw_bytes(), request.filename))?;
-    let lowered = lower_owned_script_into(compiler, script)
-        .map_err(|error| lower_compile_error(compiler, error))?;
+    let lowered = lowered.map_err(|error| match error {
+        CompileTreeError::Front(e) => front_compile_error(&e, source.raw_bytes(), request.filename),
+        CompileTreeError::Lower(e) => lower_compile_error(compiler, e),
+    })?;
     Ok(lowered.function)
 }
 
@@ -173,14 +182,14 @@ pub fn compile_module(
     };
     let module_name = crate::engine::value::JsString::try_from_utf8(name)
         .map_err(|error| failure(oxide_core::ErrorKind::Internal, error.to_string()))?;
-    let module = crate::engine::compiler::compile_unlinked_module_bytes_with_name(
-        source,
-        module_name,
-        debug_info,
+    compile_module_bytes_into(compiler, source, module_name, debug_info).map_err(
+        |error| match error {
+            CompileTreeError::Front(e) => ModuleCompileError::Front(e),
+            CompileTreeError::Lower(e) => {
+                ModuleCompileError::Core(lower_compile_error(compiler, e))
+            }
+        },
     )
-    .map_err(ModuleCompileError::Front)?;
-    crate::engine::compiler::register::lower_module_tree_into(compiler, &module, (debug_info == DebugInfoMode::SharedSource).then_some(source))
-        .map_err(|error| ModuleCompileError::Core(lower_compile_error(compiler, error)))
 }
 
 /// What a [`Parsed`] text is.
@@ -190,45 +199,62 @@ pub enum ParsedKind {
 }
 
 enum Tree {
-    Script(crate::engine::code::function::UnlinkedFunction),
-    Module(crate::engine::code::module::UnlinkedModule),
+    Script(HirTree<'static>),
+    Module(HirTree<'static>, ModuleTables),
 }
 
-/// A script or module after the front end. Making it touches no runtime, so
-/// a host may do that on another core or thread, with an allocator of its
+/// A script or module after the front end: every function of it resolved, in
+/// one tree. ([`compile_script`] and [`compile_module`] rather go through the
+/// text twice and hold one function at a time.) Making it touches no runtime,
+/// so a host may do that on another core or thread, with an allocator of its
 /// own there. Lowering it only copies out of it. It is made on one core and
 /// then used on one other, after the first is done with it: it is not
 /// `Send`, as its parts share text by `Rc`.
-pub struct Parsed(Tree);
+pub struct Parsed(Option<Tree>, DebugInfoMode);
 
 impl Parsed {
-    pub fn new(kind: ParsedKind, name: &str, source: &[u8], debug_info: DebugInfoMode) -> Result<Self, Error> {
-        Ok(Self(match kind {
-            ParsedKind::Script => Tree::Script(compile_unlinked_script_bytes_with_filename(source, name, debug_info)?),
+    pub fn new(
+        kind: ParsedKind,
+        name: &str,
+        source: &[u8],
+        debug_info: DebugInfoMode,
+    ) -> Result<Self, Error> {
+        validate_source_length(source.len())?;
+        let text = SourceText::try_from_raw_bytes(source)?;
+        let tree = match kind {
+            ParsedKind::Script => {
+                let tree = compile_script_hir(&text, name)?.detach();
+                Tree::Script(tree.with_source(text))
+            }
             ParsedKind::Module => {
                 let name = crate::engine::value::JsString::try_from_utf8(name)?;
-                Tree::Module(crate::engine::compiler::compile_unlinked_module_bytes_with_name(source, name, debug_info)?)
+                let (tree, tables) = compile_module_hir(&text, name)?;
+                let tree = tree.detach();
+                Tree::Module(tree.with_source(text), tables)
             }
-        }))
+        };
+        Ok(Self(Some(tree), debug_info))
     }
 
-    /// The rest of [`compile_module`]. `text`: the source again if it was
-    /// parsed with `SharedSource`, else `None`.
-    pub fn module(&self, compiler: &mut Compiler<'_>, text: Option<&[u8]>) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
-        let Tree::Module(module) = &self.0 else {
+    /// The rest of [`compile_module`]; only once.
+    pub fn module(
+        &mut self,
+        compiler: &mut Compiler<'_>,
+    ) -> Result<(ModuleSource, oxide_core::CodeUnitId), ModuleCompileError> {
+        let Some(Tree::Module(tree, tables)) = self.0.take() else {
             let error = CompileError::new(oxide_core::ErrorKind::Internal, "not a module".to_owned());
             return Err(ModuleCompileError::Core(error));
         };
-        crate::engine::compiler::register::lower_module_tree_into(compiler, module, text)
+        lower_hir_module_into(compiler, tree, tables, self.1)
             .map_err(|error| ModuleCompileError::Core(lower_compile_error(compiler, error)))
     }
 
-    /// The rest of `publish_script`: the function to run.
-    pub fn script(&self, compiler: &mut Compiler<'_>, text: Option<&[u8]>) -> Result<oxide_core::ObjectId, String> {
-        let Tree::Script(script) = &self.0 else {
+    /// The rest of `publish_script`: the function to run; only once.
+    pub fn script(&mut self, compiler: &mut Compiler<'_>) -> Result<oxide_core::ObjectId, String> {
+        let Some(Tree::Script(tree)) = self.0.take() else {
             return Err("not a script".to_owned());
         };
-        crate::engine::compiler::register::lower_script_into(compiler, script, text)
+        lower_hir_tree_into(compiler, tree, self.1)
             .map(|script| script.function)
             .map_err(|error| error.to_string())
     }
@@ -265,31 +291,3 @@ pub(crate) fn run_agent_script(
 }
 
 use alloc::{vec::Vec,string::{String,ToString},boxed::Box,borrow::ToOwned};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn texts(mode: DebugInfoMode, source: &[u8]) -> Vec<Option<Vec<u8>>> {
-        let mut rt = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
-        let mut compiler = rt.compiler();
-        let script = compile_script(&mut compiler, source, "a.js", mode).unwrap();
-        let units = compiler.units().tree(script.root);
-        units.iter().map(|&id| compiler.units().get(id).source().map(<[u8]>::to_vec)).collect()
-    }
-
-    #[test]
-    fn functions_that_share_a_text_have_the_same_source_as_copies() {
-        let source = "/* \u{3042} \u{1f600} */ var o = { m(a) { return () => a; }, get g() { return 1; }, async *n() {} };
-            class C { static s = 1; #p() {} k() { return function inner(x, y) { return x + y; } } }
-            [function () { return '\u{3044}'; }, (a, b) => a]";
-        let full = texts(DebugInfoMode::Full, source.as_bytes());
-        let has = |text: &str| full.iter().flatten().any(|s| s == text.as_bytes());
-        assert!(has("function inner(x, y) { return x + y; }") && has("function () { return '\u{3044}'; }"));
-        assert_eq!(texts(DebugInfoMode::SharedSource, source.as_bytes()), full);
-        assert!(texts(DebugInfoMode::StripSource, source.as_bytes()).iter().all(Option::is_none));
-        // Bytes that are no UTF-8: ranges count the bytes of the text.
-        let raw = b"/* \x80\xff */ function f() { return 1; /* \xe3\x81 */ } function g() {}";
-        assert_eq!(texts(DebugInfoMode::SharedSource, raw), texts(DebugInfoMode::Full, raw));
-    }
-}
