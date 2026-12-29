@@ -117,7 +117,12 @@ pub(crate) fn string_text(heap: &Heap, value: Value) -> String {
 }
 
 fn string_eq(heap: &Heap, a: StringId, b: StringId) -> bool {
-    a == b || heap.string(a).repr() == heap.string(b).repr()
+    if a == b {
+        return true;
+    }
+    let (a, b) = (heap.string(a), heap.string(b));
+    // Two atoms with the same text are one record.
+    !(a.is_atom && b.is_atom) && a.len() == b.len() && a.repr() == b.repr()
 }
 
 fn string_cmp(heap: &Heap, a: StringId, b: StringId) -> Ordering {

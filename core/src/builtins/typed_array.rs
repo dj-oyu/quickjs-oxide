@@ -668,8 +668,8 @@ pub(super) fn byte_offset(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
 
 pub(super) fn length(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_any(cx, &site)?;
-    Ok(Value::number(
-        typed::length(cx.heap, object).unwrap_or(0) as f64
+    Ok(crate::vm::number::number(
+        typed::length(cx.heap, object).unwrap_or(0) as f64,
     ))
 }
 
