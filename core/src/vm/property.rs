@@ -295,7 +295,8 @@ pub(crate) fn get(cx: &mut Cx<'_>, receiver: Value, key: PropertyKey) -> Result<
 /// validity cell), on its prototype chain, or on `%String.prototype%`'s chain
 /// for a string receiver. Accessors, exotic objects, index keys and complete
 /// misses leave the entry as it was. `fill` is false for the reserved no-cache
-/// site.
+/// site (a unit's named accesses past the first 255): those share the
+/// megamorphic table, which is keyed by shape and name instead of by site.
 #[inline(never)]
 pub(crate) fn get_cached(
     cx: &mut Cx<'_>,
@@ -304,9 +305,8 @@ pub(crate) fn get_cached(
     site: IcSite,
     fill: bool,
 ) -> Result<Value, Throw> {
-    if cx.heap.ics.is_megamorphic(site.index)
-        && let Some(object) = receiver.as_object()
-    {
+    let shared = !fill || cx.heap.ics.is_megamorphic(site.index);
+    if shared && let Some(object) = receiver.as_object() {
         let shape = cx.heap.shape_of(object).index();
         if let Some(entry) = cx.heap.ics.mega_entry(shape, key.raw()) {
             let heap = &*cx.heap;
@@ -367,7 +367,7 @@ pub(crate) fn get_cached(
         }
     }
     let (start, string) = match receiver.kind() {
-        Kind::Object if fill && !matches!(key.kind(), KeyKind::Index(_)) => {
+        Kind::Object if !matches!(key.kind(), KeyKind::Index(_)) => {
             (receiver.as_object().unwrap(), false)
         }
         Kind::String if fill && named => (cx.realm.intrinsic(Intrinsic::StringPrototype), true),
@@ -457,7 +457,7 @@ pub(crate) fn get_cached(
             w2: slot,
             w3: cell.index(),
         };
-        if heap.ics.is_megamorphic(site.index) && !string {
+        if shared && !string {
             filled = heap.record_mega(key.raw(), fill);
         } else {
             filled = heap.record_field(site.index, fill);

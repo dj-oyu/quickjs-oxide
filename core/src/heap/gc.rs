@@ -184,7 +184,18 @@ pub struct Room {
     /// Capacity growth is independent of the collection trigger.
     pub(crate) compact_growth: bool,
     pub(super) retain_fields: bool,
+    /// Under a cap: what may still be allocated before the cap is checked
+    /// again (see [`Heap::renew_lease`]). A growth step ends it.
+    lease: usize,
 }
+
+/// The longest lease, and what each safepoint costs it besides its nominal
+/// bytes: records and tables that `nominal_bytes` leaves out.
+const LEASE: usize = 1 << 20;
+const LEASE_COST: usize = 256;
+/// The free room below the cap that a lease needs: more than one operation
+/// can add in growth steps (at most 2 MiB each) and tables.
+const LEASE_ROOM: usize = 16 << 20;
 
 impl Room {
     /// No budget and no trigger (`GcPolicy::Manual`, the arenas' tests).
@@ -194,6 +205,7 @@ impl Room {
             threshold: usize::MAX,
             compact_growth: false,
             retain_fields: false,
+            lease: 0,
         }
     }
 
@@ -205,17 +217,20 @@ impl Room {
             threshold,
             compact_growth: false,
             retain_fields: false,
+            lease: 0,
         }
     }
 
     fn reset_budget(&mut self, next: Room) {
         self.left = next.left;
         self.threshold = next.threshold;
+        self.lease = 0;
     }
 
     /// Charges a growth step of `bytes`.
     #[inline]
     pub fn take(&mut self, bytes: usize) {
+        self.lease = 0;
         self.left = self
             .left
             .saturating_sub(bytes.min(isize::MAX as usize) as isize);
@@ -244,6 +259,9 @@ pub struct GcState {
     /// `max(min_heap, (1 + growth_factor) × live)` after the last one, raised
     /// to one growth step above reserved memory when that is more.
     pub(crate) budget: usize,
+    /// The cap and the flattening reserve the running lease was given for.
+    lease_cap: usize,
+    lease_reserve: usize,
     pub min_heap: usize,
     pub growth_factor: f64,
     pub limits: HeapLimits,
@@ -299,6 +317,8 @@ impl GcState {
             allocated: 0,
             room: Room::new(budget, DEFAULT_MIN_HEAP),
             budget,
+            lease_cap: 0,
+            lease_reserve: 0,
             min_heap: DEFAULT_MIN_HEAP,
             growth_factor: 2.0,
             limits,
@@ -397,11 +417,50 @@ impl Heap {
         }
         let nominal = need.nominal_bytes();
         let allocated = self.gc.allocated.saturating_add(nominal);
-        if allocated < self.gc.room.threshold && !self.gc.always_slow() {
+        if allocated < self.gc.room.threshold
+            && (!self.gc.always_slow() || self.use_lease(nominal))
+        {
             self.gc.allocated = allocated;
             return Ok(());
         }
         self.safepoint_slow(need, keep, nominal)
+    }
+
+    /// Whether the last cap check still covers an operation of `nominal`
+    /// bytes. A heap far below its cap need not add up every arena and table
+    /// at each allocation.
+    #[inline]
+    fn use_lease(&mut self, nominal: usize) -> bool {
+        #[cfg(feature = "gc-stress")]
+        if self.gc.stress {
+            return false;
+        }
+        let cost = nominal.saturating_add(LEASE_COST);
+        if cost > self.gc.room.lease
+            || self.gc.lease_cap != self.gc.limits.max_bytes
+            || self.flattening_reserve() > self.gc.lease_reserve
+        {
+            return false;
+        }
+        self.gc.room.lease -= cost;
+        true
+    }
+
+    /// After a cap check that passed: with at least half of the cap free, the
+    /// next ones may be skipped until [`LEASE`] bytes are allocated, a growth
+    /// step is taken, the ropes' reserve grows by as much, the cap changes or
+    /// a collection runs.
+    fn renew_lease(&mut self) {
+        let cap = self.gc.limits.max_bytes;
+        let reserve = self.flattening_reserve();
+        let free = cap.saturating_sub(self.bytes().saturating_add(reserve));
+        self.gc.room.lease = if free >= (cap / 2).max(LEASE_ROOM) {
+            LEASE
+        } else {
+            0
+        };
+        self.gc.lease_cap = cap;
+        self.gc.lease_reserve = reserve.saturating_add(LEASE);
     }
 
     #[cold]
@@ -425,6 +484,9 @@ impl Heap {
             if capped && self.over_cap(need) {
                 return Err(HeapError::OutOfMemory);
             }
+        }
+        if capped {
+            self.renew_lease();
         }
         self.gc.allocated = self.gc.allocated.saturating_add(nominal);
         Ok(())
