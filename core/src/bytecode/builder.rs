@@ -225,6 +225,7 @@ impl CodeBuilder {
             spill_slots: layout.spill_slots,
             ic_base: 0.into(),
             ic_count,
+            far_sites: Default::default(),
             children: layout.children.into(),
             captures: layout.captures.into(),
             debug_name: layout.name.into(),

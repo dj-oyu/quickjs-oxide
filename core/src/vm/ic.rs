@@ -10,7 +10,10 @@
 //! a recycled id. Entries are weak.
 //!
 //! A unit's entries are one range. An image may defer the entire range to
-//! first entry. A freed dynamic unit returns its range,
+//! first entry. The interpreter does the same for functions compiled at run
+//! time, and lets the first call of one without a loop go without: such a call
+//! seldom passes a site twice, so it runs on the *cold range*, whose entries
+//! stay empty ([`IcStore::is_cold`]). A freed dynamic unit returns its range,
 //! emptied, to a free list sorted by position, where it merges with its
 //! neighbours; a unit published later takes the first range that fits.
 //!
@@ -162,6 +165,11 @@ pub const MEGA_TAG: u32 = NONE - 3;
 /// `w0` of a `GetField` entry for `length` read on an array or a string: the
 /// array's length or the string's unit count, with no shape to compare.
 pub const LENGTH_TAG: u32 = NONE - 4;
+/// `w2` of a `GetField` entry for a name that nothing on the receiver's chain
+/// has: the read gives `undefined` while the chain's cell holds. `w1` is the
+/// chain's last object. Only the interpreter fills it: compiled code reads the
+/// slot without a look at this mark.
+pub const ABSENT: u32 = NONE;
 /// Entries a polymorphic site probes, in order, on the out-of-line path.
 pub const POLY: usize = 4;
 /// Maximum entries of the direct-mapped table megamorphic `GetField` sites
@@ -241,6 +249,9 @@ pub(crate) fn get_hit(
     };
     if !cells.get(entry.w3).valid {
         return None;
+    }
+    if entry.w2 == ABSENT {
+        return Some(Value::UNDEFINED);
     }
     Some(values.get_at(objects.get(holder).slots_start + entry.w2))
 }
@@ -329,6 +340,10 @@ impl IcStats {
     }
 }
 
+/// Sites of the cold range. A unit with more takes its own range at the first
+/// call.
+const COLD_SITES: u32 = 1024;
+
 /// Every cache entry of every published unit: unit `u`'s entries are
 /// `entries[base..base + u.ic_count]` once `u.ic_base() == Some(base)`.
 #[derive(Default)]
@@ -340,6 +355,8 @@ pub struct IcStore {
     free: Vec<(u32, u32)>,
     /// Ranges that can still be returned by a collection.
     returnable: usize,
+    /// The start of the cold range plus one, or 0 before a unit needs it.
+    cold: u32,
     /// The rows of polymorphic sites, each owned by one site.
     pub(crate) poly: Vec<[IcEntry; POLY]>,
     /// Row indices by site, or NONE. Allocated only up to sites that turn
@@ -436,6 +453,19 @@ impl Heap {
         Ok(())
     }
 
+    /// Whether the interpreter runs this runtime's code, not the JIT.
+    #[inline(always)]
+    pub(crate) fn interpreted(&self) -> bool {
+        #[cfg(feature = "oracle")]
+        {
+            self.vm.jit.oracle
+        }
+        #[cfg(not(feature = "oracle"))]
+        {
+            false
+        }
+    }
+
     /// Records a cache miss for the currently executing frame's instruction.
     #[inline(always)]
     pub(crate) fn count_ic_miss(&mut self, site: IcSite, kind: IcKind, filled: bool) {
@@ -468,6 +498,24 @@ impl Heap {
         unit: &mut CodeUnit,
         dynamic: bool,
     ) -> Result<(), HeapError> {
+        unit.number_far_sites();
+        if !dynamic && unit.ic_count > 0 && self.interpreted() {
+            // The range waits for the call that needs it.
+            if unit.ic_count > COLD_SITES {
+                unit.ic_base.set(u32::MAX);
+                return Ok(());
+            }
+            if self.ics.cold == 0 {
+                let room = self.remaining_bytes();
+                if self.ics.prepare_sites(COLD_SITES, false, room).is_ok() {
+                    self.ics.cold = self.ics.take(COLD_SITES) + 1;
+                }
+            }
+            if self.ics.cold != 0 {
+                unit.ic_base.set((self.ics.cold - 1) | CodeUnit::NO_RANGE);
+                return Ok(());
+            }
+        }
         let bytes = if dynamic { unit.bytes() } else { 0 };
         let prepare = |heap: &mut Heap| -> Result<(), HeapError> {
             let room = heap
@@ -601,13 +649,15 @@ impl IcStore {
         free.reserve(&mut self.free)
     }
 
-    /// Commit the range after preparing the unit or the entire image.
-    pub(crate) fn reserve(&mut self, unit: &CodeUnit, dynamic: bool) {
-        let count = unit.ic_count;
-        if count == 0 {
-            unit.ic_base.set(0);
-            return;
-        }
+    /// Whether site `index` lies in the range units without one run on: its
+    /// entries are never filled.
+    #[inline]
+    pub(crate) fn is_cold(&self, index: usize) -> bool {
+        (index as u32).wrapping_sub(self.cold.wrapping_sub(1)) < COLD_SITES && self.cold != 0
+    }
+
+    /// Takes a prepared range of `count` empty entries.
+    fn take(&mut self, count: u32) -> u32 {
         let (first, pos) = self.placement(count);
         if let Some(pos) = pos {
             let len = self.free[pos].1;
@@ -617,19 +667,36 @@ impl IcStore {
                 self.free[pos] = (first + count, len - count);
             }
         }
-        self.returnable += usize::from(dynamic);
         let len = (first + count) as usize;
         if len > self.entries.len() {
             self.entries.resize(len, IcEntry::EMPTY);
             self.kinds.resize(len, IcKind::Get);
         }
+        first
+    }
+
+    /// Commit the range after preparing the unit or the entire image.
+    pub(crate) fn reserve(&mut self, unit: &CodeUnit, dynamic: bool) {
+        let count = unit.ic_count;
+        if count == 0 {
+            unit.ic_base.set(0);
+            return;
+        }
+        let first = self.take(count);
+        self.returnable += usize::from(dynamic);
+        let len = (first + count) as usize;
         // Sites the instructions do not name (the reserved no-cache field
         // site) keep the field kind and stay empty.
         let first = first as usize;
         self.kinds[first..len].fill(IcKind::Get);
-        for insn in unit.code.iter() {
+        for (pc, insn) in unit.code.iter().enumerate() {
             if let (Some(kind), Some(site)) = (IcKind::of(insn.op), insn.site()) {
-                self.kinds[first + site as usize] = kind;
+                let site = if matches!(kind, IcKind::Get | IcKind::Set) {
+                    unit.field_site(*insn, pc).0
+                } else {
+                    site as usize
+                };
+                self.kinds[first + site] = kind;
             }
         }
         unit.ic_base.set(first as u32);
@@ -741,7 +808,7 @@ impl IcStore {
     pub(crate) fn record(&mut self, index: usize, fill: IcEntry) -> bool {
         let kind = self.kinds[index];
         let current = self.entries[index];
-        if current.w0 == MEGA_TAG {
+        if current.w0 == MEGA_TAG || self.is_cold(index) {
             return false;
         }
         let row_index = self.poly_sites.get(index).copied().unwrap_or(NONE);

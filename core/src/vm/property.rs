@@ -305,6 +305,8 @@ pub(crate) fn get_cached(
     site: IcSite,
     fill: bool,
 ) -> Result<Value, Throw> {
+    let cold = cx.heap.ics.is_cold(site.index);
+    let fill = fill && !cold;
     let shared = !fill || cx.heap.ics.is_megamorphic(site.index);
     if shared && let Some(object) = receiver.as_object() {
         let shape = cx.heap.shape_of(object).index();
@@ -399,7 +401,8 @@ pub(crate) fn get_cached(
         }
         match heap.prototype_of(holder) {
             Some(prototype) => holder = prototype,
-            None => break Err(None),
+            None if string || !named || holder == start || !cx.interpreted() => break Err(None),
+            None => break Ok(super::ic::ABSENT),
         }
     };
     if pending {
@@ -419,6 +422,14 @@ pub(crate) fn get_cached(
             return value_of(cx, found, receiver);
         }
     };
+    if cold {
+        cx.heap.count_ic_miss(site, IcKind::Get, false);
+        return Ok(if slot == super::ic::ABSENT {
+            Value::UNDEFINED
+        } else {
+            cx.heap.get_slot(holder, slot)
+        });
+    }
     // The receiver is in a register and the holder on its chain (or the
     // chain of an intrinsic), so both survive the cell's allocation; the
     // value is read after it.
@@ -464,6 +475,9 @@ pub(crate) fn get_cached(
         }
     }
     heap.count_ic_miss(site, IcKind::Get, filled);
+    if slot == super::ic::ABSENT {
+        return Ok(Value::UNDEFINED);
+    }
     Ok(heap.get_slot(holder, slot))
 }
 
@@ -503,6 +517,7 @@ pub(crate) fn set_cached(
     }
     let names = cx.realm.names;
     let cacheable = fill
+        && !cx.heap.ics.is_cold(site.index)
         && match key.kind() {
             KeyKind::String(id) => id != names.length,
             KeyKind::Symbol(_) => true,

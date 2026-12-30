@@ -229,6 +229,7 @@ fn alloc_view(
         kind,
         byte_offset,
         length,
+        buffer: cx.heap.objects.get(buffer.index()).payload,
     };
     let object = cx
         .heap

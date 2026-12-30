@@ -300,6 +300,12 @@ fn fast_internal<'a>(
     internals.get(header.payload)
 }
 
+/// The internal record of a view's buffer, by way of its slot 0.
+fn buffer_record(objects: &Arena<ObjectHeader>, internal: &Internal) -> Option<u32> {
+    let buffer = internal.slots.first()?.as_object()?;
+    Some(objects.get(buffer.index()).payload)
+}
+
 /// Decodes an IEEE-754 binary16 element out of line so rare `Float16Array`
 /// reads do not bloat `fast_get`.
 #[cold]
@@ -577,11 +583,11 @@ pub(crate) fn fast_get(
     index: u32,
 ) -> Option<Value> {
     let internal = fast_internal(objects, internals, object);
-    let InternalData::View(view) = internal.data else {
+    let InternalData::View(view) = &internal.data else {
         return None;
     };
-    let buffer_id = internal.slots.first()?.as_object()?;
-    let InternalData::Buffer(store) = &fast_internal(objects, internals, buffer_id).data else {
+    debug_assert_eq!(Some(view.buffer), buffer_record(objects, internal));
+    let InternalData::Buffer(store) = &internals.get(view.buffer).data else {
         return None;
     };
     let bytes = store.owned_slice()?;
@@ -592,9 +598,14 @@ pub(crate) fn fast_get(
         if store.detached || index >= length {
             return None;
         }
+        // Matrices and vertices, before the jump table of the other kinds.
+        if view.kind == ElementKind::Float32 {
+            let &raw = bytes.as_chunks::<4>().0.get((view.byte_offset >> 2) + index)?;
+            return Some(Value::number(f64::from(f32::from_le_bytes(raw))));
+        }
         return fast_read_element(view.kind, bytes, view.byte_offset, index);
     }
-    fast_get_resizable(view, bytes, store.detached, index)
+    fast_get_resizable(*view, bytes, store.detached, index)
 }
 
 /// `a[i] = v` for an owned numeric typed array, an int32 index and a number:
@@ -618,12 +629,8 @@ pub(crate) fn fast_set(
     if view.kind.is_bigint() {
         return false;
     }
-    let Some(store) = internal.slots.first().and_then(|slot| slot.as_object()) else {
-        return false;
-    };
-    let header = objects.get(store.index());
-    debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
-    let InternalData::Buffer(buffer) = &mut internals.get_mut(header.payload).data else {
+    debug_assert_eq!(Some(view.buffer), buffer_record(objects, internal));
+    let InternalData::Buffer(buffer) = &mut internals.get_mut(view.buffer).data else {
         return false;
     };
     // Shared bytes need atomic writes. A borrowed asset needs the slow path
@@ -692,6 +699,7 @@ mod tests {
                     kind,
                     byte_offset,
                     length,
+                    buffer: heap.objects.get(buffer_id.index()).payload,
                 }),
                 0,
             )

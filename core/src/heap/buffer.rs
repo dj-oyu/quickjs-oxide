@@ -290,6 +290,8 @@ pub struct View {
     /// The length in elements (bytes for a `DataView`); `None` tracks the
     /// buffer's length.
     pub length: Option<usize>,
+    /// The buffer's internal record: slot 0's payload, which never changes.
+    pub buffer: u32,
 }
 
 impl View {

@@ -528,6 +528,7 @@ fn read_unit(
         // Eager installation replaces the pending offset before publishing.
         ic_base: if ic_count == 0 { 0 } else { u32::MAX }.into(),
         ic_count,
+        far_sites: Default::default(),
         children: children.into(),
         captures: captures.into(),
         debug_name: name,

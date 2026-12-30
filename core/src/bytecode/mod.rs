@@ -344,6 +344,10 @@ pub struct CodeUnit {
     pub(crate) ic_base: core::cell::Cell<u32>,
     /// Cache sites, numbered by [`CodeBuilder::finish`](builder::CodeBuilder::finish).
     pub ic_count: u32,
+    /// The cache sites of the named reads and writes past the first 255, by
+    /// instruction; empty if there are none, or no room to number them. Made
+    /// when the heap admits the unit ([`Self::number_far_sites`]).
+    pub(crate) far_sites: Box<[u16]>,
     /// Inner functions, by `MakeClosure` index. Published before the unit.
     pub children: Box<[CodeUnitId]>,
     /// The cells a closure over this unit captures, from the frame that
@@ -361,6 +365,49 @@ pub struct CodeUnit {
 }
 
 impl CodeUnit {
+    fn is_far(insn: &Insn) -> bool {
+        matches!(insn.op, Opcode::GetField | Opcode::SetField)
+            && insn.c == crate::vm::ic::FIELD_NO_SITE
+    }
+
+    /// Gives the named reads and writes that share the reserved site one of
+    /// their own, after all others. A unit that needs more than 16 bits for
+    /// them keeps the shared one, as do units of an image.
+    pub(crate) fn number_far_sites(&mut self) {
+        let far = self.code.iter().filter(|insn| Self::is_far(insn)).count();
+        if far == 0 || !self.far_sites.is_empty() || self.ic_count as usize + far > 0xffff {
+            return;
+        }
+        let mut sites = alloc::vec::Vec::new();
+        if sites.try_reserve_exact(self.code.len()).is_err() {
+            return;
+        }
+        let mut next = self.ic_count as u16;
+        for insn in self.code.iter() {
+            sites.push(if Self::is_far(insn) {
+                next += 1;
+                next - 1
+            } else {
+                0
+            });
+        }
+        self.ic_count = u32::from(next);
+        self.far_sites = sites.into();
+    }
+
+    /// The site of the named read or write `insn` at `pc`, and whether it may
+    /// be filled.
+    #[inline(always)]
+    pub(crate) fn field_site(&self, insn: Insn, pc: usize) -> (usize, bool) {
+        if insn.c != crate::vm::ic::FIELD_NO_SITE {
+            return (insn.c as usize, true);
+        }
+        match self.far_sites.get(pc) {
+            Some(&site) => (site as usize, true),
+            None => (insn.c as usize, false),
+        }
+    }
+
     /// Access the optional tables without creating them.
     pub fn metadata(&self) -> Option<&UnitMetadata> {
         self.metadata.as_deref()
@@ -408,19 +455,50 @@ impl CodeUnit {
     }
 
     /// First entry in this runtime's inline-cache store, or `None` while
-    /// an image function's cache range is deferred.
+    /// the function has no range of its own: it has not been called, or it
+    /// runs its first call on the store's cold range.
     #[inline]
     pub fn ic_base(&self) -> Option<u32> {
         let base = self.ic_base.get();
-        (base != u32::MAX).then_some(base)
+        (base & Self::NO_RANGE == 0).then_some(base)
     }
 
-    /// Every frame has a cache range before it starts executing. Resuming
+    /// Set in `ic_base` while the unit has no range of its own. All bits set
+    /// ([`u32::MAX`]): its first call takes one. Otherwise the rest is the
+    /// start of the cold range.
+    pub(crate) const NO_RANGE: u32 = 1 << 31;
+    /// With [`Self::NO_RANGE`]: the call that needs no range is over.
+    const RAN: u32 = 1 << 30;
+
+    /// Whether the call that starts now may do without a cache range: the
+    /// first one of a function without a loop, which seldom passes a site
+    /// twice. A function called from a loop has its range from the second
+    /// turn.
+    pub(crate) fn run_cold(&self) -> bool {
+        let base = self.ic_base.get();
+        if base & Self::RAN != 0 || self.has_loop() {
+            return false;
+        }
+        self.ic_base.set(base | Self::RAN);
+        true
+    }
+
+    fn has_loop(&self) -> bool {
+        self.code.iter().enumerate().any(|(pc, insn)| {
+            matches!(
+                insn.op.format(),
+                Format::Jump | Format::AJump | Format::ABJump | Format::AShortJump
+            ) && insn.imm as usize <= pc
+        })
+    }
+
+    /// Every frame has a cache range before it starts executing, its own or
+    /// the cold one. Resuming
     /// a frame keeps that range, even after a collection.
     #[inline(always)]
     pub(crate) fn active_ic_base(&self) -> usize {
-        debug_assert!(self.ic_base().is_some());
-        self.ic_base.get() as usize
+        debug_assert!(self.ic_base.get() != u32::MAX);
+        (self.ic_base.get() & (Self::RAN - 1)) as usize
     }
 
     /// The instruction at `pc` with keys resolved in the publishing runtime.
@@ -671,6 +749,7 @@ impl CodeUnit {
 
     pub(crate) fn table_bytes(&self) -> usize {
         core::mem::size_of_val(&*self.children)
+            + core::mem::size_of_val(&*self.far_sites)
             + core::mem::size_of_val(&*self.captures)
             + self.debug_name.len()
             + self.metadata().map_or(0, UnitMetadata::bytes)

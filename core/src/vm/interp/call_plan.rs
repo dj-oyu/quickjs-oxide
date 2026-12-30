@@ -25,7 +25,11 @@ fn get_hit_own(heap: &Heap, entry: &IcEntry, header: &ObjectHeader) -> Option<Va
 /// cold helper.
 #[inline(always)]
 fn get_hit_proto(heap: &Heap, entry: &IcEntry, header: &ObjectHeader) -> Option<Value> {
-    if header.shape.0 == entry.w0 && entry.w1 != NONE && heap.cells.get(entry.w3).valid {
+    if header.shape.0 == entry.w0
+        && entry.w1 != NONE
+        && entry.w2 != ic::ABSENT
+        && heap.cells.get(entry.w3).valid
+    {
         return Some(
             heap.values
                 .get_at(heap.objects.get(entry.w1).slots_start + entry.w2),
@@ -48,6 +52,9 @@ fn get_hit_header_slow(heap: &Heap, entry: &IcEntry, header: &ObjectHeader) -> O
     }
     if !heap.cells.get(entry.w3).valid {
         return None;
+    }
+    if entry.w2 == ic::ABSENT {
+        return Some(Value::UNDEFINED);
     }
     Some(
         heap.values

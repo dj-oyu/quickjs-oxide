@@ -410,6 +410,12 @@ fn dynamic_unit(heap: &Heap, id: CodeUnitId) -> UnitRef<'static> {
 }
 
 impl Cx<'_> {
+    /// Whether the interpreter runs this runtime's code, not the JIT.
+    #[inline(always)]
+    pub(crate) fn interpreted(&self) -> bool {
+        self.heap.interpreted()
+    }
+
     /// Every published unit, for readers that hold no unit across a heap
     /// call.
     pub(crate) fn units(&self) -> crate::bytecode::Units<'_> {

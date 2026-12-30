@@ -157,7 +157,7 @@ fn prepare_frame_slow(
     if *poll == 0 {
         error::poll_interrupts(cx)?;
     }
-    if unit.ic_base().is_none() {
+    if unit.ic_base().is_none() && !unit.run_cold() {
         // The caller still roots the arguments and new.target in the
         // register file. The frame does not yet root the callee or a
         // freshly constructed receiver. Leave the range pending on OOM.
@@ -2678,7 +2678,8 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         // The hit reads the heap's arenas as fields, disjoint from
                         // the register file, so the window stays.
                         let object = reg!(insn.b);
-                        let site = ic_base + insn.c as usize;
+                        let (site, fill) = unit.field_site(insn, pc - 1);
+                        let site = ic_base + site;
                         let entry = cx.heap.ics.entries[site];
                         let heap = &cx.heap.objects;
                         if let Some(value) = ic::get_hit(
@@ -2693,7 +2694,6 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             cx.heap.ics.count_hit(IcKind::Get);
                             continue 'dispatch;
                         }
-                        let fill = insn.c != FIELD_NO_SITE;
                         write!(
                             'dispatch,
                             insn.a,
@@ -2710,7 +2710,8 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         let insn = *insn;
                         // The arenas are borrowed as in `GetField`.
                         let (object, value) = (reg!(insn.a), reg!(insn.b));
-                        let site = ic_base + insn.c as usize;
+                        let (site, fill) = unit.field_site(insn, pc - 1);
+                        let site = ic_base + site;
                         let entry = cx.heap.ics.entries[site];
                         if ic::set_hit(
                             &mut cx.heap.objects,
@@ -2723,7 +2724,6 @@ fn oracle(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             cx.heap.ics.count_hit(IcKind::Set);
                             continue 'dispatch;
                         }
-                        let fill = insn.c != FIELD_NO_SITE;
                         property::set_cached(
                             cx,
                             object,
